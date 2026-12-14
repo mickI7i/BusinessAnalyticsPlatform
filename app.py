@@ -7,6 +7,7 @@ from modules.products import show_products
 from modules.inventory import show_inventory
 from modules.finance import show_financial_reports
 from modules.future_analytics import show_future_analytics
+from modules.data_import import show_data_import
 
 
 st.set_page_config(
@@ -59,8 +60,7 @@ elif page == "Future Analytics":
     show_future_analytics()
 
 elif page == "Data Import":
-    st.title("Data Import")
-    st.caption("CSV and Excel importing will be implemented here.")
+    show_data_import()
 
 elif page == "Settings":
     st.title("Business Settings")
