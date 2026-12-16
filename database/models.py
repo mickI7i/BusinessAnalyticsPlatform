@@ -10,7 +10,7 @@ from sqlalchemy import (
     Date,
     ForeignKey,
     Numeric,
-    UniqueConstraint
+    UniqueConstraint,
 )
 
 from sqlalchemy.orm import declarative_base, relationship
@@ -100,7 +100,10 @@ class SaleItem(Base):
 
     quantity = Column(Integer, nullable=False)
     unit_price = Column(Numeric(12, 2), nullable=False)
+
+    # Actual unit cost consumed from the selected costing method.
     cost_price = Column(Numeric(12, 2), nullable=False)
+
     vat_rate = Column(Numeric(5, 2), nullable=False)
     subtotal = Column(Numeric(12, 2), nullable=False)
     vat_amount = Column(Numeric(12, 2), nullable=False)
@@ -150,3 +153,102 @@ class Expense(Base):
     expense_date = Column(Date, default=date.today, nullable=False)
 
     business = relationship("Business", back_populates="expenses")
+
+
+# ---------------------------------------------------------
+# NEW: PURCHASES AND SUPPLIERS
+# ---------------------------------------------------------
+
+class Purchase(Base):
+    __tablename__ = "Purchases"
+
+    id = Column(Integer, primary_key=True)
+    business_id = Column(
+        Integer,
+        ForeignKey("Businesses.id"),
+        nullable=False
+    )
+
+    supplier_name = Column(String(150), nullable=False)
+    purchase_date = Column(DateTime, default=datetime.now, nullable=False)
+    total_cost = Column(Numeric(12, 2), nullable=False)
+    notes = Column(String(250))
+
+    items = relationship(
+        "PurchaseItem",
+        back_populates="purchase",
+        cascade="all, delete-orphan"
+    )
+
+
+class PurchaseItem(Base):
+    __tablename__ = "PurchaseItems"
+
+    id = Column(Integer, primary_key=True)
+    purchase_id = Column(
+        Integer,
+        ForeignKey("Purchases.id"),
+        nullable=False
+    )
+    product_id = Column(
+        Integer,
+        ForeignKey("Products.id"),
+        nullable=False
+    )
+
+    quantity = Column(Integer, nullable=False)
+    unit_cost = Column(Numeric(12, 4), nullable=False)
+    total_cost = Column(Numeric(12, 2), nullable=False)
+
+    purchase = relationship("Purchase", back_populates="items")
+    product = relationship("Product")
+
+
+# ---------------------------------------------------------
+# NEW: INVENTORY COST LAYERS
+# ---------------------------------------------------------
+
+class InventoryCostLayer(Base):
+    __tablename__ = "InventoryCostLayers"
+
+    id = Column(Integer, primary_key=True)
+    business_id = Column(
+        Integer,
+        ForeignKey("Businesses.id"),
+        nullable=False
+    )
+    product_id = Column(
+        Integer,
+        ForeignKey("Products.id"),
+        nullable=False
+    )
+
+    received_at = Column(DateTime, default=datetime.now, nullable=False)
+    quantity_received = Column(Numeric(14, 4), nullable=False)
+    quantity_remaining = Column(Numeric(14, 4), nullable=False)
+    unit_cost = Column(Numeric(12, 4), nullable=False)
+
+    source_type = Column(String(30), nullable=False, default="Opening")
+    source_id = Column(Integer, nullable=True)
+
+
+# ---------------------------------------------------------
+# NEW: INVENTORY SETTINGS
+# ---------------------------------------------------------
+
+class InventorySettings(Base):
+    __tablename__ = "InventorySettings"
+
+    id = Column(Integer, primary_key=True)
+    business_id = Column(
+        Integer,
+        ForeignKey("Businesses.id"),
+        nullable=False,
+        unique=True
+    )
+
+    costing_method = Column(
+        String(20),
+        nullable=False,
+        default="FIFO"
+    )

@@ -2,8 +2,21 @@
 import streamlit as st
 import pandas as pd
 
+from datetime import date
+from decimal import Decimal
+
 from database.connection import SessionLocal
 from database.models import Product, StockMovement
+
+from modules.inventory_costing import (
+    money,
+    get_inventory_settings,
+    set_costing_method,
+    ensure_opening_layer,
+    inventory_valuation,
+    receive_stock,
+    consume_stock,
+)
 
 
 BUSINESS_ID = 1
@@ -12,7 +25,7 @@ BUSINESS_ID = 1
 def show_inventory():
 
     st.title("Inventory Management")
-    st.caption("Monitor stock levels and record stock movements.")
+    st.caption("Manage stock, valuation methods and stock movements.")
 
     with SessionLocal() as db:
 
@@ -25,54 +38,163 @@ def show_inventory():
             st.info("Add products before managing inventory.")
             return
 
-        inventory_data = []
+        settings = get_inventory_settings(db, BUSINESS_ID)
 
-        for p in products:
-            inventory_data.append({
-                "SKU": p.sku,
-                "Product": p.name,
-                "Category": p.category,
-                "Stock": p.stock_quantity,
-                "Cost Price": float(p.cost_price),
-                "Stock Value": float(p.cost_price) * p.stock_quantity
-            })
+        for product in products:
+            ensure_opening_layer(db, product)
 
-        inventory = pd.DataFrame(inventory_data)
+        db.flush()
+        db.commit()
 
-        st.subheader("Stock Overview")
+        st.subheader("Inventory Costing Method")
 
-        col1, col2, col3 = st.columns(3)
+        methods = ["FIFO", "LIFO", "Weighted Average"]
 
-        col1.metric("Products", len(inventory))
-
-        col2.metric(
-            "Total Units",
-            int(inventory["Stock"].sum())
+        selected_method = st.selectbox(
+            "Choose how inventory costs are calculated",
+            methods,
+            index=methods.index(settings.costing_method)
         )
 
-        col3.metric(
-            "Inventory Value",
-            f"€{inventory['Stock Value'].sum():,.2f}"
+        if st.button("Save Costing Method"):
+            try:
+                set_costing_method(
+                    db,
+                    BUSINESS_ID,
+                    selected_method
+                )
+                db.commit()
+                st.success(
+                    f"Costing method saved: {selected_method}"
+                )
+                st.rerun()
+            except Exception as error:
+                db.rollback()
+                st.error(f"Could not update costing method: {error}")
+
+        st.caption(
+            "Changing the method affects future stock consumption. "
+            "It does not rewrite the cost of completed historical sales."
         )
 
         st.divider()
 
-        st.subheader("Update Stock")
+        inventory_rows = []
+
+        for product in products:
+            quantity, value = inventory_valuation(db, product)
+
+            inventory_rows.append({
+                "ID": product.id,
+                "SKU": product.sku,
+                "Product": product.name,
+                "Category": product.category,
+                "Stock": product.stock_quantity,
+                "Low Stock At": product.low_stock_threshold,
+                "Average / Listed Cost": (
+                    float(value / quantity) if quantity else 0
+                ),
+                "Inventory Value": float(value)
+            })
+
+        inventory = pd.DataFrame(inventory_rows)
+
+        total_units = int(inventory["Stock"].sum())
+        total_value = inventory["Inventory Value"].sum()
+        low_count = sum(
+            p.stock_quantity <= p.low_stock_threshold
+            for p in products
+        )
+
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Active Products", len(products))
+        col2.metric("Units in Stock", total_units)
+        col3.metric("Inventory Value", f"€{total_value:,.2f}")
+
+        if low_count:
+            st.warning(f"{low_count} product(s) are at or below their low-stock threshold.")
+        else:
+            st.success("All products are above their low-stock thresholds.")
+
+        st.divider()
+
+        st.subheader("Low-Stock Products")
+
+        low_rows = [
+            {
+                "SKU": p.sku,
+                "Product": p.name,
+                "Current Stock": p.stock_quantity,
+                "Threshold": p.low_stock_threshold
+            }
+            for p in products
+            if p.stock_quantity <= p.low_stock_threshold
+        ]
+
+        if low_rows:
+            st.dataframe(
+                pd.DataFrame(low_rows),
+                use_container_width=True,
+                hide_index=True
+            )
+        else:
+            st.info("No products currently need restocking.")
+
+        st.divider()
+
+        st.subheader("Configure Low-Stock Threshold")
 
         product_options = {
-            f"{p.sku} - {p.name}": p.id
-            for p in products
+            f"{p.sku} - {p.name}": p.id for p in products
         }
 
-        with st.form("stock_update_form"):
+        with st.form("threshold_form"):
 
-            selected = st.selectbox(
-                "Select Product",
+            threshold_label = st.selectbox(
+                "Product",
                 list(product_options.keys())
             )
 
+            threshold_product = next(
+                p for p in products
+                if p.id == product_options[threshold_label]
+            )
+
+            new_threshold = st.number_input(
+                "Alert when stock is at or below",
+                min_value=0,
+                max_value=1000000,
+                value=int(threshold_product.low_stock_threshold),
+                step=1
+            )
+
+            save_threshold = st.form_submit_button("Save Threshold")
+
+            if save_threshold:
+                threshold_product.low_stock_threshold = int(new_threshold)
+                db.commit()
+                st.success("Low-stock threshold updated.")
+                st.rerun()
+
+        st.divider()
+
+        st.subheader("Manual Stock Adjustment")
+
+        with st.form("stock_adjustment_form"):
+
+            selected_label = st.selectbox(
+                "Product",
+                list(product_options.keys()),
+                key="adjust_product"
+            )
+
+            product = next(
+                p for p in products
+                if p.id == product_options[selected_label]
+            )
+
             movement_type = st.selectbox(
-                "Movement Type",
+                "Adjustment Type",
                 ["Stock In", "Stock Out", "Set Stock Level"]
             )
 
@@ -83,85 +205,82 @@ def show_inventory():
                 step=1
             )
 
-            notes = st.text_input("Notes (optional)")
+            unit_cost = st.number_input(
+                "Unit cost for new stock (€)",
+                min_value=0.0,
+                value=float(product.cost_price),
+                step=0.50,
+                format="%.2f",
+                help="Used when adding stock. Existing stock keeps its existing cost layers."
+            )
 
-            submitted = st.form_submit_button("Save Stock Change")
+            notes = st.text_input("Reason / Notes")
 
-            if submitted:
+            save_adjustment = st.form_submit_button("Save Stock Adjustment")
 
-                product_id = product_options[selected]
+            if save_adjustment:
 
-                product = db.query(Product).filter_by(
-                    id=product_id,
-                    business_id=BUSINESS_ID
-                ).first()
+                try:
+                    old_stock = product.stock_quantity
 
-                old_stock = product.stock_quantity
+                    if movement_type == "Stock In":
+                        difference = int(quantity)
 
-                if movement_type == "Stock In":
-                    new_stock = old_stock + quantity
+                    elif movement_type == "Stock Out":
+                        difference = -int(quantity)
 
-                elif movement_type == "Stock Out":
-                    new_stock = old_stock - quantity
+                    else:
+                        difference = int(quantity) - old_stock
 
-                else:
-                    new_stock = quantity
+                    if difference == 0:
+                        st.info("No stock change was necessary.")
 
-                if new_stock < 0:
-                    st.error("Not enough stock available.")
+                    elif difference > 0:
+                        receive_stock(
+                            db,
+                            product,
+                            difference,
+                            Decimal(str(unit_cost)),
+                            source_type="Adjustment"
+                        )
 
-                elif new_stock == old_stock:
-                    st.info("The stock quantity has not changed.")
+                    else:
+                        consume_stock(
+                            db,
+                            product,
+                            abs(difference),
+                            settings.costing_method
+                        )
 
-                else:
-                    difference = new_stock - old_stock
+                    if difference != 0:
+                        db.add(
+                            StockMovement(
+                                business_id=BUSINESS_ID,
+                                product_id=product.id,
+                                movement_type=movement_type,
+                                quantity_change=difference,
+                                quantity_after=product.stock_quantity,
+                                notes=notes.strip() or "Manual stock adjustment"
+                            )
+                        )
 
-                    product.stock_quantity = new_stock
+                        db.commit()
+                        st.success("Stock adjustment saved.")
+                        st.rerun()
 
-                    movement = StockMovement(
-                        business_id=BUSINESS_ID,
-                        product_id=product.id,
-                        movement_type=movement_type,
-                        quantity_change=difference,
-                        quantity_after=new_stock,
-                        notes=notes.strip() or None
-                    )
-
-                    db.add(movement)
-                    db.commit()
-
-                    st.success("Stock change saved to SQL Server!")
-                    st.rerun()
+                except Exception as error:
+                    db.rollback()
+                    st.error(f"Stock adjustment failed: {error}")
 
         st.divider()
 
         st.subheader("Current Inventory")
 
         st.dataframe(
-            inventory,
+            inventory.drop(columns=["ID"]),
             use_container_width=True,
             hide_index=True
         )
-
-        st.divider()
-
-        st.subheader("Low Stock Products")
-
-        low_stock = inventory[
-            inventory["Stock"] <= 5
-        ]
-
-        if low_stock.empty:
-            st.success("No products currently have low stock.")
-
-        else:
-            st.warning("Some products have low stock.")
-
-            st.dataframe(
-                low_stock[["SKU", "Product", "Stock"]],
-                use_container_width=True,
-                hide_index=True
-            )
 
         st.divider()
 
@@ -175,21 +294,54 @@ def show_inventory():
 
         if movements:
 
-            movement_data = []
+            movement_types = sorted({
+                m.movement_type for m in movements
+            })
 
-            for m in movements:
-                movement_data.append({
-                    "Date": m.created_at.strftime("%Y-%m-%d %H:%M"),
-                    "SKU": m.product.sku,
-                    "Product": m.product.name,
-                    "Movement": m.movement_type,
-                    "Change": m.quantity_change,
-                    "New Stock": m.quantity_after,
-                    "Notes": m.notes
+            filter_col1, filter_col2 = st.columns(2)
+
+            selected_type = filter_col1.selectbox(
+                "Movement type",
+                ["All"] + movement_types
+            )
+
+            movement_search = filter_col2.text_input(
+                "Search product or SKU"
+            )
+
+            movement_rows = []
+
+            for movement in movements:
+
+                if (
+                    selected_type != "All"
+                    and movement.movement_type != selected_type
+                ):
+                    continue
+
+                product = movement.product
+
+                if movement_search.strip():
+                    term = movement_search.casefold()
+
+                    if (
+                        term not in product.name.casefold()
+                        and term not in product.sku.casefold()
+                    ):
+                        continue
+
+                movement_rows.append({
+                    "Date": movement.created_at.strftime("%Y-%m-%d %H:%M"),
+                    "SKU": product.sku,
+                    "Product": product.name,
+                    "Movement": movement.movement_type,
+                    "Change": movement.quantity_change,
+                    "Stock After": movement.quantity_after,
+                    "Notes": movement.notes
                 })
 
             st.dataframe(
-                pd.DataFrame(movement_data),
+                pd.DataFrame(movement_rows),
                 use_container_width=True,
                 hide_index=True
             )

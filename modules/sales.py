@@ -1,15 +1,22 @@
 
 import streamlit as st
 import pandas as pd
+
 from decimal import Decimal
-from datetime import datetime
+from datetime import datetime, date, time
 
 from database.connection import SessionLocal
 from database.models import (
     Product,
     Sale,
     SaleItem,
-    StockMovement
+    StockMovement,
+)
+
+from modules.inventory_costing import (
+    money,
+    consume_stock,
+    get_inventory_settings,
 )
 
 
@@ -19,173 +26,374 @@ BUSINESS_ID = 1
 def show_sales():
 
     st.title("Sales Management")
-    st.caption("Record sales and monitor transactions.")
+    st.caption("Create transactions and review your sales history.")
 
     with SessionLocal() as db:
+
+        settings = get_inventory_settings(db, BUSINESS_ID)
+
+        st.info(
+            f"Inventory costing method currently in use: "
+            f"**{settings.costing_method}**"
+        )
 
         products = db.query(Product).filter_by(
             business_id=BUSINESS_ID,
             is_active=True
         ).order_by(Product.name).all()
 
-        st.subheader("Record a New Sale")
+        product_map = {p.id: p for p in products}
+
+        st.subheader("Create a Sale")
 
         if not products:
-            st.warning(
-                "You need to add products in Products before recording a sale."
-            )
-
+            st.warning("Add products before recording a sale.")
         else:
 
             product_options = {
-                f"{p.sku} - {p.name}": p.id
+                f"{p.sku} - {p.name} (Stock: {p.stock_quantity})": p.id
                 for p in products
             }
 
-            with st.form("new_sale_form"):
+            if "sales_cart" not in st.session_state:
+                st.session_state.sales_cart = []
 
-                selected = st.selectbox(
+            col1, col2, col3 = st.columns([3, 1, 1])
+
+            with col1:
+                selected_label = st.selectbox(
                     "Product",
-                    list(product_options.keys())
+                    list(product_options.keys()),
+                    key="sales_product_select"
                 )
 
-                product_id = product_options[selected]
+            selected_product_id = product_options[selected_label]
+            selected_product = product_map[selected_product_id]
 
-                product = next(
-                    p for p in products if p.id == product_id
-                )
-
-                st.caption(
-                    f"Available stock: {product.stock_quantity} | "
-                    f"Selling price: €{product.selling_price:,.2f}"
-                )
-
-                col1, col2 = st.columns(2)
-
-                quantity = col1.number_input(
+            with col2:
+                quantity = st.number_input(
                     "Quantity",
                     min_value=1,
                     value=1,
-                    step=1
+                    step=1,
+                    key="sales_quantity"
                 )
 
-                vat_rate = col2.selectbox(
-                    "VAT Rate (%)",
+            with col3:
+                vat_rate = st.selectbox(
+                    "VAT %",
                     [0, 8, 18],
-                    index=2
+                    index=2,
+                    key="sales_vat"
                 )
 
-                submitted = st.form_submit_button("Save Sale")
+            st.caption(
+                f"Selling price: €{selected_product.selling_price:,.2f} "
+                f"per unit."
+            )
 
-                if submitted:
+            if st.button("Add Product to Sale", type="secondary"):
+                existing = next(
+                    (
+                        item for item in st.session_state.sales_cart
+                        if item["product_id"] == selected_product_id
+                        and item["vat_rate"] == vat_rate
+                    ),
+                    None
+                )
 
-                    if quantity > product.stock_quantity:
-                        st.error("Not enough stock available.")
+                if existing:
+                    existing["quantity"] += int(quantity)
+                else:
+                    st.session_state.sales_cart.append({
+                        "product_id": selected_product_id,
+                        "quantity": int(quantity),
+                        "vat_rate": int(vat_rate)
+                    })
 
-                    else:
-                        subtotal = (
-                            product.selling_price * quantity
-                        )
+                st.rerun()
 
-                        vat_amount = (
-                            subtotal * Decimal(str(vat_rate)) / 100
-                        )
+            if st.session_state.sales_cart:
 
-                        total = subtotal + vat_amount
+                st.markdown("#### Current Sale")
+
+                cart_rows = []
+
+                subtotal = Decimal("0")
+                vat_total = Decimal("0")
+
+                for item in st.session_state.sales_cart:
+                    product = product_map.get(item["product_id"])
+
+                    if product is None:
+                        continue
+
+                    line_subtotal = (
+                        Decimal(product.selling_price)
+                        * item["quantity"]
+                    )
+
+                    line_vat = (
+                        line_subtotal
+                        * Decimal(item["vat_rate"])
+                        / Decimal("100")
+                    )
+
+                    subtotal += line_subtotal
+                    vat_total += line_vat
+
+                    cart_rows.append({
+                        "SKU": product.sku,
+                        "Product": product.name,
+                        "Quantity": item["quantity"],
+                        "Unit Price": float(product.selling_price),
+                        "VAT %": item["vat_rate"],
+                        "Subtotal": float(line_subtotal),
+                        "VAT Amount": float(line_vat)
+                    })
+
+                st.dataframe(
+                    pd.DataFrame(cart_rows),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                total = subtotal + vat_total
+
+                col1, col2, col3 = st.columns(3)
+                col1.metric("Subtotal", f"€{money(subtotal):,.2f}")
+                col2.metric("VAT", f"€{money(vat_total):,.2f}")
+                col3.metric("Total", f"€{money(total):,.2f}")
+
+                col1, col2 = st.columns(2)
+
+                if col1.button("Complete Sale", type="primary"):
+                    try:
+                        # Check total required quantity per product first.
+                        required = {}
+
+                        for item in st.session_state.sales_cart:
+                            pid = item["product_id"]
+                            required[pid] = (
+                                required.get(pid, 0) + item["quantity"]
+                            )
+
+                        for pid, required_quantity in required.items():
+                            product = product_map[pid]
+
+                            if product.stock_quantity < required_quantity:
+                                raise ValueError(
+                                    f"Not enough stock for {product.name}. "
+                                    f"Available: {product.stock_quantity}; "
+                                    f"required: {required_quantity}."
+                                )
 
                         sale = Sale(
                             business_id=BUSINESS_ID,
                             sale_date=datetime.now(),
-                            subtotal=subtotal,
-                            vat_amount=vat_amount,
-                            total=total
+                            subtotal=money(subtotal),
+                            vat_amount=money(vat_total),
+                            total=money(total)
                         )
 
                         db.add(sale)
                         db.flush()
 
-                        item = SaleItem(
-                            sale_id=sale.id,
-                            product_id=product.id,
-                            quantity=quantity,
-                            unit_price=product.selling_price,
-                            cost_price=product.cost_price,
-                            vat_rate=Decimal(str(vat_rate)),
-                            subtotal=subtotal,
-                            vat_amount=vat_amount,
-                            total=total
-                        )
+                        for item in st.session_state.sales_cart:
+                            product = product_map[item["product_id"]]
+                            qty = item["quantity"]
 
-                        db.add(item)
+                            _, actual_unit_cost = consume_stock(
+                                db,
+                                product,
+                                qty,
+                                settings.costing_method
+                            )
 
-                        # Reduce stock after a successful sale
-                        product.stock_quantity -= quantity
+                            line_subtotal = (
+                                Decimal(product.selling_price) * qty
+                            )
 
-                        movement = StockMovement(
-                            business_id=BUSINESS_ID,
-                            product_id=product.id,
-                            movement_type="Sale",
-                            quantity_change=-quantity,
-                            quantity_after=product.stock_quantity,
-                            notes=f"Sale #{sale.id}"
-                        )
+                            line_vat = (
+                                line_subtotal
+                                * Decimal(item["vat_rate"])
+                                / Decimal("100")
+                            )
 
-                        db.add(movement)
+                            line_total = line_subtotal + line_vat
+
+                            db.add(
+                                SaleItem(
+                                    sale_id=sale.id,
+                                    product_id=product.id,
+                                    quantity=qty,
+                                    unit_price=money(product.selling_price),
+                                    cost_price=actual_unit_cost,
+                                    vat_rate=Decimal(str(item["vat_rate"])),
+                                    subtotal=money(line_subtotal),
+                                    vat_amount=money(line_vat),
+                                    total=money(line_total)
+                                )
+                            )
+
+                            db.add(
+                                StockMovement(
+                                    business_id=BUSINESS_ID,
+                                    product_id=product.id,
+                                    movement_type="Sale",
+                                    quantity_change=-qty,
+                                    quantity_after=product.stock_quantity,
+                                    notes=f"Sale #{sale.id}"
+                                )
+                            )
+
                         db.commit()
 
-                        st.success(
-                            f"Sale #{sale.id} saved successfully!"
-                        )
+                        st.session_state.sales_cart = []
 
+                        st.success(
+                            f"Sale #{sale.id} completed and saved."
+                        )
                         st.rerun()
+
+                    except Exception as error:
+                        db.rollback()
+                        st.error(f"Sale was not saved: {error}")
+
+                if col2.button("Clear Sale"):
+                    st.session_state.sales_cart = []
+                    st.rerun()
 
         st.divider()
 
-        st.subheader("Transaction History")
+        st.subheader("Sales History")
 
-        sales = db.query(Sale).filter_by(
+        all_sales = db.query(Sale).filter_by(
             business_id=BUSINESS_ID
         ).order_by(Sale.sale_date.desc()).all()
 
-        if sales:
+        search_col, date_col1, date_col2 = st.columns([2, 1, 1])
 
-            records = []
+        search_text = search_col.text_input(
+            "Search by sale ID or product"
+        )
 
-            for sale in sales:
-                for item in sale.items:
-                    records.append({
-                        "Sale ID": sale.id,
-                        "Date": sale.sale_date.strftime("%Y-%m-%d %H:%M"),
-                        "Product": item.product.name,
-                        "Quantity": item.quantity,
-                        "Unit Price": float(item.unit_price),
-                        "VAT": float(item.vat_rate),
-                        "Subtotal": float(item.subtotal),
-                        "VAT Amount": float(item.vat_amount),
-                        "Total": float(item.total)
-                    })
+        start_date = date_col1.date_input(
+            "From",
+            value=date.today().replace(day=1),
+            key="sales_filter_from"
+        )
 
-            df = pd.DataFrame(records)
+        end_date = date_col2.date_input(
+            "To",
+            value=date.today(),
+            key="sales_filter_to"
+        )
 
-            col1, col2, col3 = st.columns(3)
+        if start_date > end_date:
+            st.error("The start date cannot be after the end date.")
+            return
 
-            col1.metric("Transactions", len(sales))
+        filtered_sales = []
 
-            col2.metric(
-                "Net Sales",
-                f"€{sum(float(s.subtotal) for s in sales):,.2f}"
-            )
+        for sale in all_sales:
 
-            col3.metric(
-                "Total Revenue",
-                f"€{sum(float(s.total) for s in sales):,.2f}"
-            )
+            sale_day = sale.sale_date.date()
+
+            if not (start_date <= sale_day <= end_date):
+                continue
+
+            if search_text.strip():
+
+                term = search_text.strip().casefold()
+
+                matches_id = term.isdigit() and sale.id == int(term)
+
+                matches_product = any(
+                    term in item.product.name.casefold()
+                    or term in item.product.sku.casefold()
+                    for item in sale.items
+                )
+
+                if not matches_id and not matches_product:
+                    continue
+
+            filtered_sales.append(sale)
+
+        st.caption(f"{len(filtered_sales)} matching transactions")
+
+        if filtered_sales:
+
+            rows = []
+
+            for sale in filtered_sales:
+                rows.append({
+                    "Sale ID": sale.id,
+                    "Date": sale.sale_date.strftime("%Y-%m-%d %H:%M"),
+                    "Items": len(sale.items),
+                    "Units": sum(i.quantity for i in sale.items),
+                    "Subtotal": float(sale.subtotal),
+                    "VAT": float(sale.vat_amount),
+                    "Total": float(sale.total),
+                    "COGS": sum(
+                        float(i.cost_price) * i.quantity
+                        for i in sale.items
+                    )
+                })
 
             st.dataframe(
-                df,
+                pd.DataFrame(rows),
                 use_container_width=True,
                 hide_index=True
             )
 
+            sale_ids = [sale.id for sale in filtered_sales]
+
+            selected_sale_id = st.selectbox(
+                "View transaction details",
+                sale_ids,
+                format_func=lambda value: f"Sale #{value}"
+            )
+
+            selected_sale = next(
+                sale for sale in filtered_sales
+                if sale.id == selected_sale_id
+            )
+
+            with st.expander(
+                f"Details for Sale #{selected_sale.id}",
+                expanded=True
+            ):
+
+                st.write(
+                    f"**Date:** "
+                    f"{selected_sale.sale_date.strftime('%Y-%m-%d %H:%M')}"
+                )
+
+                detail_rows = []
+
+                for item in selected_sale.items:
+                    detail_rows.append({
+                        "Product": item.product.name,
+                        "SKU": item.product.sku,
+                        "Quantity": item.quantity,
+                        "Unit Price": float(item.unit_price),
+                        "Unit Cost": float(item.cost_price),
+                        "VAT %": float(item.vat_rate),
+                        "Subtotal": float(item.subtotal),
+                        "VAT": float(item.vat_amount),
+                        "Total": float(item.total)
+                    })
+
+                st.dataframe(
+                    pd.DataFrame(detail_rows),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.write(
+                    f"**Sale total:** €{selected_sale.total:,.2f}"
+                )
+
         else:
-            st.info("No sales have been recorded yet.")
+            st.info("No transactions match these filters.")
