@@ -4,6 +4,7 @@ import pandas as pd
 
 from decimal import Decimal
 from datetime import datetime, date, time
+from modules.app_settings import get_preferences
 
 from database.connection import SessionLocal
 from database.models import (
@@ -80,12 +81,21 @@ def show_sales():
                 )
 
             with col3:
+                preferences = get_preferences(db, BUSINESS_ID)
+                vat_options = [0, 8 , 18]
+
+                default_vat = int (
+                    preferences.get("default_vat_rate", 18)
+                )
                 vat_rate = st.selectbox(
-                    "VAT %",
-                    [0, 8, 18],
-                    index=2,
+                    "VAT Rate (%)",
+                    vat_options,
+                    index=vat_options.index(
+                        default_vat if default_vat in vat_options else 18
+                    ),
                     key="sales_vat"
                 )
+              
 
             st.caption(
                 f"Selling price: €{selected_product.selling_price:,.2f} "

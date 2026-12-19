@@ -1,5 +1,6 @@
 
 from datetime import datetime, date
+from sqlalchemy import Text
 
 from sqlalchemy import (
     Column,
@@ -251,4 +252,27 @@ class InventorySettings(Base):
         String(20),
         nullable=False,
         default="FIFO"
+    )
+class BusinessSettings(Base):
+    __tablename__ = "BusinessSettings"
+
+    id = Column(Integer, primary_key=True)
+
+    business_id = Column(
+        Integer,
+        ForeignKey("Businesses.id"),
+        nullable=False,
+        unique=True
+    )
+
+    settings_json = Column(
+        Text,
+        nullable=False,
+        default="{}"
+    )
+
+    demo_data_loaded = Column(
+        Boolean,
+        nullable=False,
+        default=False
     )

@@ -1,5 +1,10 @@
-
 import streamlit as st
+
+from database.connection import engine, SessionLocal
+from database.models import Base
+
+from modules.app_settings import get_preferences
+
 
 from modules.dashboard import show_dashboard
 from modules.sales import show_sales
@@ -9,6 +14,7 @@ from modules.finance import show_financial_reports
 from modules.future_analytics import show_future_analytics
 from modules.data_import import show_data_import
 from modules.purchases import show_purchases
+from modules.settings_page import show_settings
 
 
 st.set_page_config(
@@ -19,105 +25,227 @@ st.set_page_config(
 )
 
 
+# Create any missing tables, including BusinessSettings.
+# Existing tables and records are not deleted.
+Base.metadata.create_all(bind=engine)
+
+
+with SessionLocal() as db:
+
+    preferences = get_preferences(db, 1)
+
+    db.commit()
+
+
+language = preferences.get("language", "English")
+
+albanian = language == "Albanian"
+
+
 st.markdown(
     """
     <style>
+        /* ---------- layout ---------- */
         .block-container {
             padding-top: 1.8rem;
             padding-bottom: 2.5rem;
-            max-width: 1500px;
+            max-width: 1550px;
         }
 
+        #MainMenu, footer { visibility: hidden; }
+
+        h1, h2, h3 { letter-spacing: -0.3px; }
+        h1 { font-weight: 800; }
+
+        /* ---------- sidebar ---------- */
         [data-testid="stSidebar"] {
-            border-right: 1px solid rgba(128, 128, 128, 0.2);
+            border-right: 1px solid rgba(128, 128, 128, 0.18);
         }
 
+        [data-testid="stSidebar"] h1 {
+            font-size: 1.35rem;
+            background: linear-gradient(90deg, #6C8CFF, #2DD4BF);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        [data-testid="stSidebar"] [role="radiogroup"] label {
+            padding: 7px 12px;
+            border-radius: 10px;
+            transition: background 0.15s ease;
+        }
+
+        [data-testid="stSidebar"] [role="radiogroup"] label:hover {
+            background: rgba(108, 140, 255, 0.12);
+        }
+
+        /* ---------- KPI cards ---------- */
         [data-testid="stMetric"] {
-            background: rgba(128, 128, 128, 0.07);
-            border: 1px solid rgba(128, 128, 128, 0.16);
-            padding: 14px 16px;
-            border-radius: 12px;
+            background: linear-gradient(
+                145deg,
+                rgba(108, 140, 255, 0.10),
+                rgba(45, 212, 191, 0.04)
+            );
+            border: 1px solid rgba(128, 128, 128, 0.18);
+            border-left: 3px solid #6C8CFF;
+            padding: 14px 18px;
+            border-radius: 14px;
+            transition: transform 0.15s ease, box-shadow 0.15s ease;
         }
 
+        [data-testid="stMetric"]:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.18);
+        }
+
+        [data-testid="stMetricLabel"] p {
+            font-size: 0.74rem;
+            font-weight: 600;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            opacity: 0.75;
+        }
+
+        [data-testid="stMetricValue"] {
+            font-weight: 700;
+        }
+
+        /* ---------- forms, buttons, tables ---------- */
         div[data-testid="stForm"] {
             border: 1px solid rgba(128, 128, 128, 0.2);
-            border-radius: 12px;
+            border-radius: 14px;
             padding: 18px;
         }
 
         div.stButton > button,
-        div.stFormSubmitButton > button {
-            border-radius: 8px;
+        div.stFormSubmitButton > button,
+        div.stDownloadButton > button {
+            border-radius: 10px;
             font-weight: 600;
         }
 
-        h1, h2, h3 {
-            letter-spacing: -0.3px;
+        [data-testid="stDataFrame"] {
+            border-radius: 12px;
+            overflow: hidden;
+            border: 1px solid rgba(128, 128, 128, 0.16);
         }
 
-        [data-testid="stDataFrame"] {
-            border-radius: 10px;
-            overflow: hidden;
+        [data-testid="stTabs"] button[role="tab"] {
+            font-weight: 600;
         }
+
+        hr { opacity: 0.35; }
     </style>
     """,
     unsafe_allow_html=True
 )
 
 
-st.title("Business Analytics Platform")
-st.caption("Sales, Inventory and Financial Analytics")
+st.sidebar.title(
+    "Platforma e Biznesit"
+    if albanian
+    else "Business Platform"
+)
 
-st.divider()
-
-
-st.sidebar.title("Business Platform")
-st.sidebar.caption("Management and analytics")
-
-page = st.sidebar.radio(
-    "Navigation",
-    [
-        "Dashboard",
-        "Sales",
-        "Products",
-        "Purchases",
-        "Inventory",
-        "Financial Reports",
-        "Future Analytics",
-        "Data Import",
-        "Settings"
-    ]
+st.sidebar.caption(
+    "Menaxhim dhe Analitikë"
+    if albanian
+    else "Management and Analytics"
 )
 
 
-if page == "Dashboard":
+pages = [
+    "Dashboard",
+    "Sales",
+    "Products",
+    "Purchases",
+    "Inventory",
+    "Financial Reports",
+    "Advanced Analytics",
+    "Data Import",
+    "Settings"
+]
+
+
+page_icons = {
+    "Dashboard": "📊",
+    "Sales": "🧾",
+    "Products": "📦",
+    "Purchases": "🛒",
+    "Inventory": "🏷️",
+    "Financial Reports": "💶",
+    "Advanced Analytics": "🔮",
+    "Data Import": "📥",
+    "Settings": "⚙️"
+}
+
+
+albanian_pages = {
+    "Dashboard": "Pasqyra",
+    "Sales": "Shitjet",
+    "Products": "Produktet",
+    "Purchases": "Blerjet",
+    "Inventory": "Inventari",
+    "Financial Reports": "Raportet Financiare",
+    "Advanced Analytics": "Analitika e Avancuar",
+    "Data Import": "Importimi i të Dhënave",
+    "Settings": "Cilësimet"
+}
+
+
+selected_page = st.sidebar.radio(
+    "Navigimi" if albanian else "Navigation",
+    pages,
+    format_func=lambda page: (
+        f"{page_icons[page]}  "
+        f"{albanian_pages[page] if albanian else page}"
+    )
+)
+
+
+st.sidebar.divider()
+
+st.sidebar.caption(
+    f"Business: {preferences.get('industry', 'Retail')}"
+)
+
+st.sidebar.caption(
+    f"Currency: {preferences.get('currency', 'EUR')}"
+)
+
+
+if selected_page == "Dashboard":
+
     show_dashboard()
 
-elif page == "Sales":
+elif selected_page == "Sales":
+
     show_sales()
 
-elif page == "Products":
+elif selected_page == "Products":
+
     show_products()
 
-elif page == "Purchases":
+elif selected_page == "Purchases":
+
     show_purchases()
 
-elif page == "Inventory":
+elif selected_page == "Inventory":
+
     show_inventory()
 
-elif page == "Financial Reports":
+elif selected_page == "Financial Reports":
+
     show_financial_reports()
 
-elif page == "Future Analytics":
+elif selected_page == "Advanced Analytics":
+
     show_future_analytics()
 
-elif page == "Data Import":
+elif selected_page == "Data Import":
+
     show_data_import()
 
-elif page == "Settings":
-    st.title("Business Settings")
-    st.caption("Business configuration and preferences.")
-    st.info(
-        "Business registration, VAT configuration, user roles "
-        "and account settings will be added in a later development phase."
-    )
+elif selected_page == "Settings":
+
+    show_settings()
