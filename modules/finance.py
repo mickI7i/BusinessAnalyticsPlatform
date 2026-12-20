@@ -48,7 +48,7 @@ def show_financial_reports():
 
         cost_of_goods = sum(
             (
-                item.cost_price * item.quantity
+                item.cogs
                 for sale in sales
                 for item in sale.items
             ),

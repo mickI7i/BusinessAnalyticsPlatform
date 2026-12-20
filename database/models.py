@@ -102,8 +102,17 @@ class SaleItem(Base):
     quantity = Column(Integer, nullable=False)
     unit_price = Column(Numeric(12, 2), nullable=False)
 
-    # Actual unit cost consumed from the selected costing method.
+    # Rounded unit cost retained for display and older clients.
     cost_price = Column(Numeric(12, 2), nullable=False)
+
+    # NULL for historical/imported rows without an inventory consumption total.
+    line_cost = Column(Numeric(22, 2), nullable=True)
+
+    @property
+    def cogs(self):
+        if self.line_cost is not None:
+            return self.line_cost
+        return self.cost_price * self.quantity
 
     vat_rate = Column(Numeric(5, 2), nullable=False)
     subtotal = Column(Numeric(12, 2), nullable=False)
@@ -227,6 +236,8 @@ class InventoryCostLayer(Base):
     received_at = Column(DateTime, default=datetime.now, nullable=False)
     quantity_received = Column(Numeric(14, 4), nullable=False)
     quantity_remaining = Column(Numeric(14, 4), nullable=False)
+    # Weighted allocations carry cents independently of four-place quantities.
+    remaining_value = Column(Numeric(22, 2), nullable=True)
     unit_cost = Column(Numeric(12, 4), nullable=False)
 
     source_type = Column(String(30), nullable=False, default="Opening")

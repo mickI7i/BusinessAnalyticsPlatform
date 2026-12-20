@@ -92,9 +92,9 @@ def show_inventory():
                 "Stock": product.stock_quantity,
                 "Low Stock At": product.low_stock_threshold,
                 "Average / Listed Cost": (
-                    float(value / quantity) if quantity else 0
+                    money(value / quantity) if quantity else money(0)
                 ),
-                "Inventory Value": float(value)
+                "Inventory Value": value
             })
 
         inventory = pd.DataFrame(inventory_rows)

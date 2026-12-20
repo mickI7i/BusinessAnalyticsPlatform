@@ -1,3 +1,4 @@
+from decimal import Decimal
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -32,9 +33,9 @@ def load_monthly_data(db):
 
         if month not in monthly:
             monthly[month] = {
-                "Revenue": 0.0,
-                "COGS": 0.0,
-                "Expenses": 0.0,
+                "Revenue": Decimal(0),
+                "COGS": Decimal(0),
+                "Expenses": Decimal(0),
                 "Transactions": 0
             }
 
@@ -44,20 +45,20 @@ def load_monthly_data(db):
 
         month = ensure_month(sale.sale_date)
 
-        monthly[month]["Revenue"] += float(sale.subtotal)
+        monthly[month]["Revenue"] += sale.subtotal
         monthly[month]["Transactions"] += 1
 
         for item in sale.items:
 
             monthly[month]["COGS"] += (
-                float(item.cost_price) * item.quantity
+                item.cogs
             )
 
     for expense in expenses:
 
         month = ensure_month(expense.expense_date)
 
-        monthly[month]["Expenses"] += float(expense.amount)
+        monthly[month]["Expenses"] += expense.amount
 
     if not monthly:
         return pd.DataFrame()
@@ -78,9 +79,9 @@ def load_monthly_data(db):
         values = monthly.get(
             month,
             {
-                "Revenue": 0.0,
-                "COGS": 0.0,
-                "Expenses": 0.0,
+                "Revenue": Decimal(0),
+                "COGS": Decimal(0),
+                "Expenses": Decimal(0),
                 "Transactions": 0
             }
         )
@@ -151,11 +152,12 @@ def forecast_trend(values, periods):
     }
 
 
-def show_future_analytics():
+def show_future_analytics(preferences=None):
 
     with SessionLocal() as db:
 
-        preferences = get_preferences(db, BUSINESS_ID)
+        if preferences is None:
+            preferences = get_preferences(db, BUSINESS_ID)
 
         currency_symbol = preferences["currency_symbol"]
 
@@ -251,11 +253,11 @@ def show_future_analytics():
         comparison = history.copy()
 
         comparison["Revenue Change %"] = (
-            comparison["Revenue"].pct_change() * 100
+            comparison["Revenue"].astype(float).pct_change() * 100
         )
 
         comparison["Profit Change %"] = (
-            comparison["Operating Result"].pct_change() * 100
+            comparison["Operating Result"].astype(float).pct_change() * 100
         )
 
         st.dataframe(
@@ -286,11 +288,11 @@ def show_future_analytics():
                     "SKU": item.product.sku,
                     "Category": item.product.category or "Other",
                     "Quantity Sold": item.quantity,
-                    "Revenue": float(item.subtotal),
-                    "COGS": float(item.cost_price) * item.quantity,
+                    "Revenue": item.subtotal,
+                    "COGS": item.cogs,
                     "Gross Profit": (
-                        float(item.subtotal)
-                        - float(item.cost_price) * item.quantity
+                        item.subtotal
+                        - item.cogs
                     )
                 })
 
@@ -312,14 +314,10 @@ def show_future_analytics():
                 ].sum()
             )
 
-            product_summary["Gross Margin %"] = np.where(
-                product_summary["Revenue"] > 0,
-                (
-                    product_summary["Gross Profit"]
-                    / product_summary["Revenue"]
-                ) * 100,
-                0
-            )
+            product_summary["Gross Margin %"] = [
+                float(profit * 100 / revenue) if revenue else 0
+                for profit, revenue in zip(product_summary["Gross Profit"], product_summary["Revenue"])
+            ]
 
             left, right = st.columns(2)
 
@@ -519,19 +517,8 @@ def show_future_analytics():
             for index in range(periods)
         ])
 
-        historical_revenue = float(
-            history["Revenue"].sum()
-        )
-
-        historical_cogs = float(
-            history["COGS"].sum()
-        )
-
-        cogs_ratio = (
-            historical_cogs / historical_revenue
-            if historical_revenue > 0
-            else 0
-        )
+        # Only the forecast model needs a floating-point ratio.
+        cogs_ratio = float(total_cogs / total_revenue) if total_revenue > 0 else 0
 
         cogs_predictions = (
             revenue_predictions * cogs_ratio

@@ -1,5 +1,6 @@
 import json
 
+from modules.inventory_costing import money
 from database.models import BusinessSettings
 
 
@@ -135,4 +136,4 @@ def format_money(value, preferences):
 
     symbol = preferences.get("currency_symbol", "€")
 
-    return f"{symbol}{float(value):,.2f}"
+    return f"{symbol}{money(value):,.2f}"

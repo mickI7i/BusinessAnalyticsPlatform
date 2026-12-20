@@ -1,6 +1,6 @@
 
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 
 from database.models import (
     Product,
@@ -18,6 +18,10 @@ def money(value):
         TWO_PLACES,
         rounding=ROUND_HALF_UP
     )
+
+
+def line_vat_amount(subtotal, rate):
+    return money(subtotal * Decimal(str(rate)) / 100)
 
 
 def precise_cost(value):
@@ -125,7 +129,9 @@ def receive_stock(
     quantity,
     unit_cost,
     source_type="Purchase",
-    source_id=None
+    source_id=None,
+    *,
+    received_at=None
 ):
     quantity = int(quantity)
     unit_cost = precise_cost(unit_cost)
@@ -144,7 +150,7 @@ def receive_stock(
         InventoryCostLayer(
             business_id=product.business_id,
             product_id=product.id,
-            received_at=datetime.now(),
+            received_at=received_at if received_at is not None else datetime.now(),
             quantity_received=Decimal(quantity),
             quantity_remaining=Decimal(quantity),
             unit_cost=unit_cost,
@@ -154,6 +160,48 @@ def receive_stock(
     )
 
     db.flush()
+
+
+def layer_value(layer):
+    if layer.remaining_value is not None:
+        return layer.remaining_value
+    return layer.quantity_remaining * layer.unit_cost
+
+
+def _weighted_sale(layers, quantity, requested, opening):
+    """Round cumulative shares so the final boundary absorbs all residuals."""
+    cost = money(opening * requested / quantity)
+    closing = opening - cost
+    cumulative = allocated = Decimal(0)
+    survivors = []
+    for layer in layers:
+        cumulative += layer.quantity_remaining
+        boundary = precise_quantity(cumulative * requested / quantity)
+        taken = boundary - allocated
+        allocated = boundary
+        value = layer_value(layer)
+        layer.quantity_remaining -= taken
+        if layer.quantity_remaining < 0 or taken < 0:
+            raise ValueError("Invalid weighted quantity allocation.")
+        layer.remaining_value = Decimal(0)
+        if layer.quantity_remaining:
+            survivors.append((layer, value))
+
+    # Preserve relative value shares among surviving receipts. If all valued
+    # receipts rounded out, distribute the last residual by surviving quantity.
+    weight = sum(value for _, value in survivors)
+    if survivors and not weight:
+        survivors = [(layer, layer.quantity_remaining) for layer, _ in survivors]
+        weight = sum(value for _, value in survivors)
+    cumulative = assigned = Decimal(0)
+    for layer, value in survivors:
+        cumulative += value
+        boundary = money(closing * cumulative / weight)
+        layer.remaining_value = boundary - assigned
+        assigned = boundary
+    if allocated != requested or assigned != closing:
+        raise ValueError("Weighted allocation did not conserve quantity and value.")
+    return cost
 
 
 def consume_stock(db, product, quantity, method=None):
@@ -178,8 +226,7 @@ def consume_stock(db, product, quantity, method=None):
             f"Available: {product.stock_quantity}."
         )
 
-    settings = get_inventory_settings(db, product.business_id)
-    method = method or settings.costing_method
+    method = method or get_inventory_settings(db, product.business_id).costing_method
 
     ensure_opening_layer(db, product)
 
@@ -198,57 +245,15 @@ def consume_stock(db, product, quantity, method=None):
             "available stock. Reconcile inventory before selling."
         )
 
-    total_inventory_value = sum(
-        (
-            Decimal(layer.quantity_remaining)
-            * Decimal(layer.unit_cost)
-            for layer in layers
-        ),
-        Decimal("0")
-    )
-
     total_cost = Decimal("0")
 
     if method == "Weighted Average":
-
-        average_cost = (
-            total_inventory_value / total_layer_quantity
-        )
-
-        total_cost = average_cost * requested
-        remaining_to_allocate = requested
-
-        # Reduce each layer proportionally, preserving its original cost.
-        for index, layer in enumerate(layers):
-
-            layer_quantity = Decimal(layer.quantity_remaining)
-
-            if index == len(layers) - 1:
-                taken = remaining_to_allocate
-            else:
-                taken = (
-                    layer_quantity
-                    / total_layer_quantity
-                    * requested
-                ).quantize(
-                    FOUR_PLACES,
-                    rounding=ROUND_HALF_UP
-                )
-
-                taken = min(taken, remaining_to_allocate)
-
-            taken = min(taken, layer_quantity)
-
-            layer.quantity_remaining = precise_quantity(
-                layer_quantity - taken
-            )
-
-            remaining_to_allocate -= taken
-
-        if remaining_to_allocate > 0:
-            raise ValueError(
-                "Unable to allocate weighted-average stock consumption."
-            )
+        opening = money(sum(layer_value(layer) for layer in layers))
+        # Products of two NUMERIC(22,2) balances can exceed the default
+        # Decimal precision before division by the total weight.
+        with localcontext() as context:
+            context.prec = 52
+            total_cost = _weighted_sale(layers, total_layer_quantity, requested, opening)
 
     else:
 
@@ -276,7 +281,13 @@ def consume_stock(db, product, quantity, method=None):
             available = Decimal(layer.quantity_remaining)
             taken = min(available, remaining)
 
-            total_cost += taken * Decimal(layer.unit_cost)
+            if layer.remaining_value is None:
+                total_cost += taken * Decimal(layer.unit_cost)
+            else:
+                # A previous weighted sale assigned this receipt a cent balance.
+                share = money(layer.remaining_value * taken / available)
+                total_cost += share
+                layer.remaining_value -= share
 
             layer.quantity_remaining = precise_quantity(
                 available - taken
@@ -307,13 +318,5 @@ def inventory_valuation(db, product):
         Decimal("0")
     )
 
-    value = sum(
-        (
-            Decimal(layer.quantity_remaining)
-            * Decimal(layer.unit_cost)
-            for layer in layers
-        ),
-        Decimal("0")
-    )
-
+    value = sum(layer_value(layer) for layer in layers)
     return quantity, money(value)

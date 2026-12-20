@@ -69,7 +69,7 @@ def show_history():
             st.subheader("Purchase history")
 
             total_purchase_value = sum(
-                float(p.total_cost or 0)
+                p.total_cost or 0
                 for p in purchases
             )
 

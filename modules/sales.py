@@ -16,6 +16,7 @@ from database.models import (
 
 from modules.inventory_costing import (
     money,
+    line_vat_amount,
     consume_stock,
     get_inventory_settings,
 )
@@ -24,7 +25,7 @@ from modules.inventory_costing import (
 BUSINESS_ID = 1
 
 
-def show_sales():
+def show_sales(preferences=None):
 
     st.title("Sales Management")
     st.caption("Create transactions and review your sales history.")
@@ -81,7 +82,8 @@ def show_sales():
                 )
 
             with col3:
-                preferences = get_preferences(db, BUSINESS_ID)
+                if preferences is None:
+                    preferences = get_preferences(db, BUSINESS_ID)
                 vat_options = [0, 8 , 18]
 
                 default_vat = int (
@@ -143,11 +145,7 @@ def show_sales():
                         * item["quantity"]
                     )
 
-                    line_vat = (
-                        line_subtotal
-                        * Decimal(item["vat_rate"])
-                        / Decimal("100")
-                    )
+                    line_vat = line_vat_amount(line_subtotal, item["vat_rate"])
 
                     subtotal += line_subtotal
                     vat_total += line_vat
@@ -213,7 +211,7 @@ def show_sales():
                             product = product_map[item["product_id"]]
                             qty = item["quantity"]
 
-                            _, actual_unit_cost = consume_stock(
+                            line_cost, actual_unit_cost = consume_stock(
                                 db,
                                 product,
                                 qty,
@@ -224,11 +222,7 @@ def show_sales():
                                 Decimal(product.selling_price) * qty
                             )
 
-                            line_vat = (
-                                line_subtotal
-                                * Decimal(item["vat_rate"])
-                                / Decimal("100")
-                            )
+                            line_vat = line_vat_amount(line_subtotal, item["vat_rate"])
 
                             line_total = line_subtotal + line_vat
 
@@ -239,6 +233,7 @@ def show_sales():
                                     quantity=qty,
                                     unit_price=money(product.selling_price),
                                     cost_price=actual_unit_cost,
+                                    line_cost=line_cost,
                                     vat_rate=Decimal(str(item["vat_rate"])),
                                     subtotal=money(line_subtotal),
                                     vat_amount=money(line_vat),
@@ -346,7 +341,7 @@ def show_sales():
                     "VAT": float(sale.vat_amount),
                     "Total": float(sale.total),
                     "COGS": sum(
-                        float(i.cost_price) * i.quantity
+                        i.cogs
                         for i in sale.items
                     )
                 })

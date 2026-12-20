@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 
 from database.connection import SessionLocal
+from modules.inventory_costing import line_vat_amount, money
 from database.models import (
     Business,
     Expense,
@@ -126,7 +127,7 @@ def _as_decimal(value: object, field_name: str) -> Decimal:
     if not number.is_finite():
         raise ValueError(f"{field_name} must be a finite number.")
 
-    return number.quantize(Decimal("0.01"))
+    return money(number)
 
 
 def _as_integer(value: object, field_name: str, minimum: int = 0) -> int:
@@ -657,16 +658,8 @@ def save_import_records(
                 )
 
                 vat_amount = sum(
-                    (
-                        (
-                            line["unit_price"]
-                            * line["quantity"]
-                            * line["vat_rate"]
-                            / Decimal("100")
-                        ).quantize(Decimal("0.01"))
-                        for line in sale_lines
-                    ),
-                    Decimal("0.00"),
+                    line_vat_amount(line["unit_price"] * line["quantity"], line["vat_rate"])
+                    for line in sale_lines
                 )
 
                 sale = Sale(
@@ -686,11 +679,7 @@ def save_import_records(
                         line["unit_price"] * line["quantity"]
                     )
 
-                    line_vat = (
-                        line_subtotal
-                        * line["vat_rate"]
-                        / Decimal("100")
-                    ).quantize(Decimal("0.01"))
+                    line_vat = line_vat_amount(line_subtotal, line["vat_rate"])
 
                     db.add(SaleItem(
                         sale_id=sale.id,
