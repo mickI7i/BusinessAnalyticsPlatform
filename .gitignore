@@ -8,3 +8,34 @@ __pycache__/
 *.ldf
 .DS_Store
 Thumbs.db
+
+# Local configuration and credentials
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Local editors, Python environments and test output
+.vscode/
+.idea/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# SQL Server files and backups
+*.ndf
+*.trn
+*.bacpac
+*.dacpac
+
+# Local operational evidence
+inventory_reconciliation.csv
+FINANCIAL_PRECISION_MIGRATION_REPORT.md
+*.log
+*.tmp
