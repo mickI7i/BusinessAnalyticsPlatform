@@ -25,9 +25,14 @@ st.set_page_config(
 )
 
 
-# Create any missing tables, including BusinessSettings.
-# Existing tables and records are not deleted.
-Base.metadata.create_all(bind=engine)
+@st.cache_resource
+def initialize_tables():
+    # Streamlit reruns this script for each interaction. Check once at startup.
+    Base.metadata.create_all(bind=engine)
+    return True
+
+
+initialize_tables()
 
 
 with SessionLocal() as db:
@@ -216,11 +221,11 @@ st.sidebar.caption(
 
 if selected_page == "Dashboard":
 
-    show_dashboard()
+    show_dashboard(preferences)
 
 elif selected_page == "Sales":
 
-    show_sales()
+    show_sales(preferences)
 
 elif selected_page == "Products":
 
@@ -240,7 +245,7 @@ elif selected_page == "Financial Reports":
 
 elif selected_page == "Advanced Analytics":
 
-    show_future_analytics()
+    show_future_analytics(preferences)
 
 elif selected_page == "Data Import":
 
@@ -248,4 +253,4 @@ elif selected_page == "Data Import":
 
 elif selected_page == "Settings":
 
-    show_settings()
+    show_settings(preferences)

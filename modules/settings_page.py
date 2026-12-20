@@ -17,7 +17,7 @@ from modules.app_settings import (
 from modules.demo_data import load_demo_dataset
 
 
-def show_settings():
+def show_settings(preferences=None):
 
     with SessionLocal() as db:
 
@@ -34,7 +34,8 @@ def show_settings():
 
             return
 
-        preferences = get_preferences(db, BUSINESS_ID)
+        if preferences is None:
+            preferences = get_preferences(db, BUSINESS_ID)
 
         language = preferences["language"]
 
@@ -224,6 +225,7 @@ def show_settings():
                         business.name = business_name.strip()
 
                         new_preferences = {
+                            **preferences,
                             "language": language,
                             "industry": industry,
                             "currency": currency,

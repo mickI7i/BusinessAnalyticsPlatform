@@ -1,9 +1,10 @@
 
 import os
 from urllib.parse import quote_plus
+from uuid import uuid4
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 
@@ -19,12 +20,18 @@ DB_DRIVER = os.getenv(
 if not DB_SERVER:
     raise ValueError("DB_SERVER is missing from the .env file.")
 
+# Allow a self-signed certificate only for explicitly configured local development.
+trust_local_certificate = (
+    DB_SERVER.lower() == "localhost"
+    and os.getenv("DB_TRUST_LOCAL_CERTIFICATE", "").lower() == "yes"
+)
+
 connection_string = (
     f"DRIVER={{{DB_DRIVER}}};"
     f"SERVER={DB_SERVER};"
     f"DATABASE={DB_NAME};"
     "Trusted_Connection=yes;"
-    "TrustServerCertificate=yes;"
+    f"TrustServerCertificate={'yes' if trust_local_certificate else 'no'};"
 )
 
 connection_url = (
@@ -43,3 +50,31 @@ SessionLocal = sessionmaker(
     autocommit=False,
     expire_on_commit=False
 )
+
+
+# All application writes use SessionLocal. Include the revision in cache keys
+# so a read already in progress at commit cannot repopulate the current cache.
+_data_revision = uuid4().hex
+
+
+def data_revision():
+    return _data_revision
+
+
+@event.listens_for(SessionLocal, "after_flush")
+def _mark_write(session, flush_context):
+    # Imports can flush several times before the final commit.
+    session.info["data_changed"] = True
+
+
+@event.listens_for(SessionLocal, "after_commit")
+def _publish_write(session):
+    global _data_revision
+    if not session.in_nested_transaction() and session.info.pop("data_changed", False):
+        _data_revision = uuid4().hex
+
+
+@event.listens_for(SessionLocal, "after_rollback")
+def _discard_write(session):
+    if not session.in_nested_transaction():
+        session.info.pop("data_changed", None)
