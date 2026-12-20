@@ -2,24 +2,20 @@
 import streamlit as st
 import pandas as pd
 
-from datetime import date
 from decimal import Decimal
 
 from database.connection import SessionLocal
-from database.models import Product, StockMovement
+from modules.app_settings import BUSINESS_ID
+from modules.history import render_history
+from database.models import Product
 
 from modules.inventory_costing import (
     money,
+    post_stock,
     get_inventory_settings,
     set_costing_method,
-    ensure_opening_layer,
-    inventory_valuation,
-    receive_stock,
-    consume_stock,
+    inventory_previews,
 )
-
-
-BUSINESS_ID = 1
 
 
 def show_inventory():
@@ -38,13 +34,7 @@ def show_inventory():
             st.info("Add products before managing inventory.")
             return
 
-        settings = get_inventory_settings(db, BUSINESS_ID)
-
-        for product in products:
-            ensure_opening_layer(db, product)
-
-        db.flush()
-        db.commit()
+        settings = get_inventory_settings(db, BUSINESS_ID, create=False)
 
         st.subheader("Inventory Costing Method")
 
@@ -79,10 +69,11 @@ def show_inventory():
 
         st.divider()
 
+        previews = inventory_previews(db, BUSINESS_ID, products)
         inventory_rows = []
 
         for product in products:
-            quantity, value = inventory_valuation(db, product)
+            quantity, value = product.stock_quantity, previews[product.id]
 
             inventory_rows.append({
                 "ID": product.id,
@@ -200,7 +191,7 @@ def show_inventory():
 
             quantity = st.number_input(
                 "Quantity",
-                min_value=0 if movement_type == "Set Stock Level" else 1,
+                min_value=0,
                 value=1,
                 step=1
             )
@@ -221,49 +212,15 @@ def show_inventory():
             if save_adjustment:
 
                 try:
-                    old_stock = product.stock_quantity
-
-                    if movement_type == "Stock In":
-                        difference = int(quantity)
-
-                    elif movement_type == "Stock Out":
-                        difference = -int(quantity)
-
-                    else:
-                        difference = int(quantity) - old_stock
-
-                    if difference == 0:
+                    before = product.stock_quantity
+                    post_stock(
+                        db, BUSINESS_ID, product, movement_type, quantity,
+                        unit_cost=Decimal(str(unit_cost)), notes=notes.strip(),
+                        method=settings.costing_method,
+                    )
+                    if product.stock_quantity == before:
                         st.info("No stock change was necessary.")
-
-                    elif difference > 0:
-                        receive_stock(
-                            db,
-                            product,
-                            difference,
-                            Decimal(str(unit_cost)),
-                            source_type="Adjustment"
-                        )
-
                     else:
-                        consume_stock(
-                            db,
-                            product,
-                            abs(difference),
-                            settings.costing_method
-                        )
-
-                    if difference != 0:
-                        db.add(
-                            StockMovement(
-                                business_id=BUSINESS_ID,
-                                product_id=product.id,
-                                movement_type=movement_type,
-                                quantity_change=difference,
-                                quantity_after=product.stock_quantity,
-                                notes=notes.strip() or "Manual stock adjustment"
-                            )
-                        )
-
                         db.commit()
                         st.success("Stock adjustment saved.")
                         st.rerun()
@@ -283,68 +240,4 @@ def show_inventory():
         )
 
         st.divider()
-
-        st.subheader("Stock Movement History")
-
-        movements = db.query(StockMovement).filter_by(
-            business_id=BUSINESS_ID
-        ).order_by(
-            StockMovement.created_at.desc()
-        ).all()
-
-        if movements:
-
-            movement_types = sorted({
-                m.movement_type for m in movements
-            })
-
-            filter_col1, filter_col2 = st.columns(2)
-
-            selected_type = filter_col1.selectbox(
-                "Movement type",
-                ["All"] + movement_types
-            )
-
-            movement_search = filter_col2.text_input(
-                "Search product or SKU"
-            )
-
-            movement_rows = []
-
-            for movement in movements:
-
-                if (
-                    selected_type != "All"
-                    and movement.movement_type != selected_type
-                ):
-                    continue
-
-                product = movement.product
-
-                if movement_search.strip():
-                    term = movement_search.casefold()
-
-                    if (
-                        term not in product.name.casefold()
-                        and term not in product.sku.casefold()
-                    ):
-                        continue
-
-                movement_rows.append({
-                    "Date": movement.created_at.strftime("%Y-%m-%d %H:%M"),
-                    "SKU": product.sku,
-                    "Product": product.name,
-                    "Movement": movement.movement_type,
-                    "Change": movement.quantity_change,
-                    "Stock After": movement.quantity_after,
-                    "Notes": movement.notes
-                })
-
-            st.dataframe(
-                pd.DataFrame(movement_rows),
-                use_container_width=True,
-                hide_index=True
-            )
-
-        else:
-            st.info("No stock movements have been recorded.")
+        render_history(db, BUSINESS_ID, "Movements", None, embedded=True)

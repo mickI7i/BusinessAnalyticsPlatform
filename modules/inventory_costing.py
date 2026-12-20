@@ -6,6 +6,9 @@ from database.models import (
     Product,
     InventoryCostLayer,
     InventorySettings,
+    StockMovement,
+    Sale,
+    Purchase,
 )
 
 
@@ -38,7 +41,7 @@ def precise_quantity(value):
     )
 
 
-def get_inventory_settings(db, business_id):
+def get_inventory_settings(db, business_id, *, create=True):
     settings = db.query(InventorySettings).filter_by(
         business_id=business_id
     ).first()
@@ -48,14 +51,16 @@ def get_inventory_settings(db, business_id):
             business_id=business_id,
             costing_method="FIFO"
         )
-        db.add(settings)
-        db.flush()
+        if create:
+            db.add(settings)
+            db.flush()
 
     return settings
 
 
-def get_cost_layers(db, product_id):
+def get_cost_layers(db, product_id, business_id=1):
     return db.query(InventoryCostLayer).filter(
+        InventoryCostLayer.business_id == business_id,
         InventoryCostLayer.product_id == product_id,
         InventoryCostLayer.quantity_remaining > 0
     ).order_by(
@@ -73,7 +78,7 @@ def ensure_opening_layer(db, product):
     reconstructed historical purchase data.
     """
 
-    layers = get_cost_layers(db, product.id)
+    layers = get_cost_layers(db, product.id, product.business_id)
 
     layer_quantity = sum(
         (Decimal(layer.quantity_remaining) for layer in layers),
@@ -230,7 +235,7 @@ def consume_stock(db, product, quantity, method=None):
 
     ensure_opening_layer(db, product)
 
-    layers = get_cost_layers(db, product.id)
+    layers = get_cost_layers(db, product.id, product.business_id)
 
     total_layer_quantity = sum(
         (Decimal(layer.quantity_remaining) for layer in layers),
@@ -310,13 +315,97 @@ def consume_stock(db, product, quantity, method=None):
 
 def inventory_valuation(db, product):
     ensure_opening_layer(db, product)
-
-    layers = get_cost_layers(db, product.id)
-
-    quantity = sum(
-        (Decimal(layer.quantity_remaining) for layer in layers),
-        Decimal("0")
+    layers = get_cost_layers(db, product.id, product.business_id)
+    return sum((layer.quantity_remaining for layer in layers), Decimal(0)), money(
+        sum(layer_value(layer) for layer in layers)
     )
 
-    value = sum(layer_value(layer) for layer in layers)
-    return quantity, money(value)
+
+def inventory_previews(db, business_id, products):
+    """Estimate missing opening layers without mutating inventory on a page view."""
+    totals = {}
+    layer = InventoryCostLayer
+    rows = db.query(
+        layer.product_id, layer.quantity_remaining, layer.unit_cost, layer.remaining_value
+    ).join(Product, Product.id == layer.product_id).filter(
+        layer.business_id == business_id, Product.business_id == business_id,
+        Product.is_active, layer.quantity_remaining > 0,
+    )
+    for row in rows:
+        quantity, value = totals.get(row.product_id, (0, 0))
+        totals[row.product_id] = quantity + row.quantity_remaining, value + layer_value(row)
+
+    previews = {}
+    for product in products:
+        if product.business_id != business_id:
+            raise ValueError("Invalid product for this business.")
+        quantity, value = totals.get(product.id, (0, 0))
+        missing = product.stock_quantity - quantity
+        if missing < 0:
+            raise ValueError(f"Cost layers exceed stock for {product.name}. Reconcile inventory.")
+        previews[product.id] = money(value + missing * product.cost_price)
+    return previews
+
+
+# A versioned prefix keeps existing movement types and historical notes intact.
+AUDIT_PREFIX = "Stock v1 | "
+
+
+def post_stock(db, business_id, product, kind, quantity, *, unit_cost=None,
+               source_id=None, notes=None, method=None, line_number=1):
+    """Post one real stock change. The caller owns the transaction and rollback."""
+    if product.business_id != business_id or product.id is None:
+        raise ValueError("Invalid product for this business.")
+    if quantity != int(quantity) or quantity < 0:
+        raise ValueError("Expected a non-negative whole quantity.")
+    # Serialize changes on SQL Server. Reject stale forms instead of overwriting stock.
+    current = db.query(Product.stock_quantity).filter_by(
+        business_id=business_id, id=product.id, is_active=True
+    ).with_hint(Product, "WITH (UPDLOCK)", dialect_name="mssql").scalar()
+    if current is None or current != product.stock_quantity:
+        raise ValueError("Stock changed or product unavailable. Refresh and retry.")
+
+    if kind == "Set Stock Level":
+        delta = int(quantity) - current
+    elif kind in ("Sale", "Stock Out"):
+        delta = -int(quantity)
+    elif kind in ("Purchase", "Import", "Stock In"):
+        delta = int(quantity)
+    else:
+        raise ValueError("Unknown stock operation.")
+    if not delta:
+        return None
+
+    if kind in ("Sale", "Purchase"):
+        source = Sale if kind == "Sale" else Purchase
+        if not source_id or not db.query(source.id).filter_by(
+            business_id=business_id, id=source_id
+        ).scalar():
+            raise ValueError("Invalid transaction reference for this business.")
+        # The product lock above serializes duplicate checks for the same line.
+        # A cart may legitimately contain the same product at two VAT rates.
+        reference = f"{kind} #{source_id} (line {line_number})"
+        duplicate = db.query(StockMovement.id).filter_by(
+            business_id=business_id, product_id=product.id, movement_type=kind,
+        ).filter(StockMovement.notes.startswith(AUDIT_PREFIX + reference)).first()
+        if duplicate:
+            raise ValueError("This stock movement has already been posted.")
+        notes = reference + (f" from {notes}" if notes else "")
+    description = AUDIT_PREFIX + (notes or "").strip()
+    if len(description) > 250:
+        raise ValueError("Movement description exceeds 250 characters.")
+
+    result = None
+    if delta > 0:
+        receive_stock(db, product, delta, unit_cost,
+                      source_type=kind if kind in ("Purchase", "Import") else "Adjustment",
+                      source_id=source_id)
+    else:
+        result = consume_stock(db, product, -delta, method)
+
+    db.add(StockMovement(
+        business_id=business_id, product_id=product.id, movement_type=kind,
+        quantity_change=delta, quantity_after=product.stock_quantity, notes=description,
+    ))
+    db.flush()
+    return result

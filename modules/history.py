@@ -1,521 +1,256 @@
-import pandas as pd
-import streamlit as st
+"""Read-only transaction history shared by navigation and operational screens."""
+import csv
+import io
+from datetime import date, datetime, time, timedelta
+from functools import partial
 
-from datetime import date
+import streamlit as st
+from sqlalchemy import case, func, or_
+from sqlalchemy.orm import contains_eager, selectinload
 
 from database.connection import SessionLocal
-from database.models import (
-    Purchase,
-    PurchaseItem,
-    StockMovement,
-    Product,
-)
-
+from database.models import Product, Purchase, PurchaseItem, Sale, SaleItem, StockMovement
 from modules.app_settings import BUSINESS_ID, format_money
+from modules.inventory_costing import AUDIT_PREFIX
+
+KINDS = {
+    "Sales": (Sale, Sale.sale_date, SaleItem),
+    "Purchases": (Purchase, Purchase.purchase_date, PurchaseItem),
+    "Movements": (StockMovement, StockMovement.created_at, None),
+}
+PAGE_SIZE = 25
 
 
-def show_history():
+def records(db, business_id, kind, *, search="", start=None, end=None,
+            supplier=None, movement_type=None, product_id=None):
+    """Match whole transactions. Always scope product lookups, including eager loads."""
+    model, stamp, item = KINDS[kind]
+    query = db.query(model).populate_existing().filter(model.business_id == business_id)
+    owned = Product.business_id == business_id
+    if item is None:
+        query = query.join(model.product).filter(owned).options(contains_eager(model.product))
+        if movement_type:
+            query = query.filter(model.movement_type == movement_type)
+        if product_id is not None:
+            query = query.filter(model.product_id == product_id)
+    else:
+        query = query.options(selectinload(
+            model.items.and_(item.product.has(owned))
+        ).joinedload(item.product.and_(owned)))
+        if model is Purchase and supplier:
+            query = query.filter(Purchase.supplier_name == supplier)
 
-    st.title("Business History")
-    st.caption(
-        "Review purchase records and every recorded inventory movement."
-    )
+    if start and end and start > end:
+        raise ValueError("The start date cannot be after the end date.")
+    if start:
+        query = query.filter(stamp >= datetime.combine(start, time.min))
+    if end and end != date.max:
+        query = query.filter(stamp < datetime.combine(end + timedelta(days=1), time.min))
 
+    term = search.strip()
+    if term:
+        def matches(column):
+            return func.lower(column).contains(term.lower(), autoescape=True)
+
+        product_match = or_(matches(Product.name), matches(Product.sku))
+        if item is None:
+            conditions = [product_match, matches(model.notes)]
+        else:
+            conditions = [model.items.any(item.product.has(owned & product_match))]
+            if model is Purchase:
+                conditions.extend([matches(model.supplier_name), matches(model.notes)])
+        number = term.removeprefix("#")
+        if number.isdecimal() and len(number) <= 10 and int(number) <= 2147483647:
+            if term.startswith("#"):
+                conditions = []
+            conditions.append(model.id == int(number))
+        query = query.filter(or_(*conditions))
+    return query.order_by(stamp.desc(), model.id.desc())
+
+
+def summary_row(record):
+    if isinstance(record, StockMovement):
+        notes = record.notes or ""
+        tagged = notes.startswith(AUDIT_PREFIX)
+        before = record.quantity_after - record.quantity_change
+        return {
+            "Movement ID": record.id, "Timestamp": record.created_at,
+            "Type": record.movement_type, "SKU": record.product.sku,
+            "Product": record.product.name, "Before": before if before >= 0 else None,
+            "Change": record.quantity_change, "After": record.quantity_after,
+            "Notes": notes.removeprefix(AUDIT_PREFIX),
+            "Tracking": "Stock v1" if tagged else "Unmarked",
+        }
+
+    items = sorted(record.items, key=lambda line: line.id)
+    products = {
+        "Products": ", ".join(f"{i.product.sku} - {i.product.name}" for i in items),
+        "Units": sum(i.quantity for i in items),
+    }
+    if isinstance(record, Sale):
+        return {
+            "Sale ID": record.id, "Timestamp": record.sale_date, **products,
+            "Subtotal": record.subtotal, "VAT": record.vat_amount, "Total": record.total,
+            "COGS": sum(i.cogs for i in items) if items else None,
+        }
+    return {
+        "Purchase ID": record.id, "Timestamp": record.purchase_date,
+        "Supplier": record.supplier_name, **products, "Total cost": record.total_cost,
+        "Notes": record.notes or "",
+    }
+
+
+def line_row(item):
+    row = {"Line ID": item.id, "SKU": item.product.sku, "Product": item.product.name,
+           "Quantity": item.quantity}
+    if isinstance(item, SaleItem):
+        return {**row, "Unit price": item.unit_price, "Unit cost": item.cost_price,
+                "VAT %": item.vat_rate, "Subtotal": item.subtotal, "VAT": item.vat_amount,
+                "Total": item.total, "COGS": item.cogs,
+                "Cost basis": "Line cost" if item.line_cost is not None else "Unit cost x qty"}
+    return {**row, "Unit cost": item.unit_cost, "Total cost": item.total_cost}
+
+
+def _csv_value(value):
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def export_csv(business_id, kind, **filters):
+    """Deferred download uses its own session. Bound the number of ORM objects."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
     with SessionLocal() as db:
+        query = records(db, business_id, kind, **filters)
+        model, stamp, _ = KINDS[kind]
+        page = query
+        while True:
+            batch = page.limit(400).all()
+            for record in batch:
+                row = summary_row(record)
+                if not output.tell():
+                    writer.writerow(row.keys())
+                writer.writerow(map(_csv_value, row.values()))
+            if len(batch) < 400:
+                break
+            # A newer posting must not shift a previously exported row into the next batch.
+            last = batch[-1]
+            timestamp = getattr(last, stamp.key)
+            page = query.filter(or_(
+                stamp < timestamp, (stamp == timestamp) & (model.id < last.id)
+            ))
+    return output.getvalue().encode("utf-8-sig")
 
-        purchases = (
-            db.query(Purchase)
-            .filter_by(business_id=BUSINESS_ID)
-            .order_by(Purchase.purchase_date.desc())
-            .all()
+
+def metrics(query, kind, preferences):
+    totals = query.order_by(None)
+    if kind == "Movements":
+        delta = StockMovement.quantity_change
+        count, received, removed = totals.with_entities(
+            func.count(StockMovement.id), func.sum(case((delta > 0, delta), else_=0)),
+            func.sum(case((delta < 0, -delta), else_=0)),
+        ).one()
+        return {"Movements": count, "Units in": received or 0, "Units out": removed or 0}
+    if kind == "Purchases":
+        count, cost = totals.with_entities(func.count(Purchase.id), func.sum(Purchase.total_cost)).one()
+        units = totals.join(Purchase.items).join(PurchaseItem.product).filter(
+            Product.business_id == Purchase.business_id
+        ).with_entities(func.sum(PurchaseItem.quantity)).scalar()
+        return {"Purchases": count, "Total cost": format_money(cost or 0, preferences),
+                "Units purchased": units or 0}
+    count, vat, gross = totals.with_entities(
+        func.count(Sale.id), func.sum(Sale.vat_amount), func.sum(Sale.total)
+    ).one()
+    return {"Sales": count, "VAT": format_money(vat or 0, preferences),
+            "Total": format_money(gross or 0, preferences)}
+
+
+def render_history(db, business_id, kind, preferences, *, embedded=False):
+    key = f"history_{business_id}_{kind}_{embedded}"
+    if embedded:
+        st.subheader({"Sales": "Sales History", "Purchases": "Purchase History",
+                      "Movements": "Stock Movement History"}[kind])
+    left, middle, right = st.columns([2, 1, 1])
+    search = left.text_input("Search", placeholder="SKU, product, #ID, supplier or notes",
+                             key=key + "_term")
+    start = middle.date_input("From", value=None, key=key + "_from")
+    end = right.date_input("To", value=None, key=key + "_to")
+    if start and end and start > end:
+        st.error("The start date cannot be after the end date.")
+        return
+    filters = dict(search=search, start=start, end=end)
+    if kind == "Movements":
+        types = db.query(StockMovement.movement_type).filter_by(
+            business_id=business_id
+        ).distinct().order_by(StockMovement.movement_type)
+        a, b = st.columns(2)
+        filters["movement_type"] = a.selectbox(
+            "Movement type", [v for (v,) in types], index=None,
+            placeholder="All types", key=key + "_type",
+        )
+        products = {pid: f"{sku} - {name}" for pid, sku, name in
+                    db.query(Product.id, Product.sku, Product.name).filter_by(
+                        business_id=business_id).order_by(Product.sku)}
+        filters["product_id"] = b.selectbox(
+            "Product", list(products), format_func=products.get, index=None,
+            placeholder="All products", key=key + "_product",
+        )
+    elif kind == "Purchases":
+        suppliers = db.query(Purchase.supplier_name).filter_by(
+            business_id=business_id
+        ).distinct().order_by(Purchase.supplier_name)
+        filters["supplier"] = st.selectbox(
+            "Supplier", [v for (v,) in suppliers], index=None,
+            placeholder="All suppliers", key=key + "_supplier",
         )
 
-        movements = (
-            db.query(StockMovement)
-            .filter_by(business_id=BUSINESS_ID)
-            .order_by(StockMovement.created_at.desc())
-            .all()
-        )
+    query = records(db, business_id, kind, **filters)
+    stats = metrics(query, kind, preferences or {})
+    for column, (label, value) in zip(st.columns(len(stats)), stats.items()):
+        column.metric(label, value)
+    count = stats[kind]
+    if not count:
+        st.info("No records match these filters.")
+        return
 
-        products = (
-            db.query(Product)
-            .filter_by(business_id=BUSINESS_ID)
-            .order_by(Product.name)
-            .all()
-        )
+    pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
+    page = 1
+    if pages > 1:
+        page = st.number_input(f"Page of {pages}", 1, pages, 1, key=key + "_page")
+    batch = query.offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all()
+    st.dataframe([summary_row(record) for record in batch], hide_index=True, width="stretch")
+    st.download_button("Export all matching records (CSV)",
+                       data=partial(export_csv, business_id, kind, **filters),
+                       file_name=f"{kind.lower()}_history.csv", mime="text/csv",
+                       key=key + "_csv", on_click="ignore")
+    if kind == "Movements":
+        st.caption("Before is derived from the recorded balance and change. Stock v1 marks "
+                   "new application postings. Unmarked rows retain their original notes.")
+        return
 
-        preferences = None
-
-        try:
-            from modules.app_settings import get_preferences
-            preferences = get_preferences(db, BUSINESS_ID)
-        except Exception:
-            preferences = {}
-
-        if not preferences:
-            preferences = {"currency_symbol": "€"}
-
-        tab_purchases, tab_movements = st.tabs([
-            "Purchase History",
-            "Stock Movement History",
-        ])
-
-        # --------------------------------------------------
-        # PURCHASE HISTORY
-        # --------------------------------------------------
-
-        with tab_purchases:
-
-            st.subheader("Purchase history")
-
-            total_purchase_value = sum(
-                p.total_cost or 0
-                for p in purchases
-            )
-
-            total_purchase_units = sum(
-                int(item.quantity or 0)
-                for purchase in purchases
-                for item in purchase.items
-            )
-
-            col1, col2, col3 = st.columns(3)
-
-            col1.metric("Total purchases", len(purchases))
-            col2.metric(
-                "Total purchase value",
-                format_money(total_purchase_value, preferences),
-            )
-            col3.metric("Units purchased", total_purchase_units)
-
-            st.divider()
-
-            if not purchases:
-                st.info("No purchase records have been saved yet.")
-
+    st.caption("Matching transactions include all lines. Product names and SKUs reflect the current catalog.")
+    for record in batch:
+        if kind == "Sales":
+            label = f"Sale #{record.id} | {record.sale_date} | {record.total:,.2f}"
+        else:
+            label = f"Purchase #{record.id} | {record.purchase_date} | {record.total_cost:,.2f}"
+        with st.expander(label):
+            if kind == "Purchases":
+                st.text(record.supplier_name)
+                if record.notes:
+                    st.text(record.notes)
+            if record.items:
+                st.dataframe([line_row(i) for i in sorted(record.items, key=lambda i: i.id)],
+                             hide_index=True, width="stretch")
             else:
-
-                suppliers = sorted({
-                    purchase.supplier_name
-                    for purchase in purchases
-                    if purchase.supplier_name
-                })
-
-                filter1, filter2, filter3 = st.columns([2, 1, 1])
-
-                search = filter1.text_input(
-                    "Search purchases",
-                    placeholder="Purchase ID, supplier, SKU or product",
-                    key="history_purchase_search",
-                )
-
-                supplier_filter = filter2.selectbox(
-                    "Supplier",
-                    ["All suppliers"] + suppliers,
-                    key="history_supplier_filter",
-                )
-
-                date_filter = filter3.selectbox(
-                    "Date range",
-                    [
-                        "All time",
-                        "This month",
-                        "Last month",
-                        "This year",
-                        "Custom range",
-                    ],
-                    key="history_purchase_period",
-                )
-
-                today = date.today()
-                start_date = None
-                end_date = today
-
-                if date_filter == "This month":
-                    start_date = today.replace(day=1)
-
-                elif date_filter == "Last month":
-                    last_day = today.replace(day=1)
-                    from datetime import timedelta
-                    last_day = last_day - timedelta(days=1)
-                    start_date = last_day.replace(day=1)
-                    end_date = last_day
-
-                elif date_filter == "This year":
-                    start_date = date(today.year, 1, 1)
-
-                elif date_filter == "Custom range":
-
-                    c1, c2 = st.columns(2)
-
-                    start_date = c1.date_input(
-                        "From",
-                        value=today.replace(day=1),
-                        key="history_purchase_from",
-                    )
-
-                    end_date = c2.date_input(
-                        "To",
-                        value=today,
-                        key="history_purchase_to",
-                    )
-
-                if start_date and start_date > end_date:
-                    st.error("The start date cannot be after the end date.")
-                    return
-
-                filtered_purchases = []
-
-                for purchase in purchases:
-
-                    purchase_day = purchase.purchase_date.date()
-
-                    if start_date and not (
-                        start_date <= purchase_day <= end_date
-                    ):
-                        continue
-
-                    if (
-                        supplier_filter != "All suppliers"
-                        and purchase.supplier_name != supplier_filter
-                    ):
-                        continue
-
-                    if search.strip():
-
-                        term = search.strip().casefold()
-
-                        matches_id = (
-                            term.isdigit()
-                            and purchase.id == int(term)
-                        )
-
-                        matches_supplier = (
-                            term in (purchase.supplier_name or "").casefold()
-                        )
-
-                        matches_product = any(
-                            (
-                                term in item.product.name.casefold()
-                                or term in item.product.sku.casefold()
-                            )
-                            for item in purchase.items
-                            if item.product
-                        )
-
-                        if not (
-                            matches_id
-                            or matches_supplier
-                            or matches_product
-                        ):
-                            continue
-
-                    filtered_purchases.append(purchase)
-
-                st.caption(
-                    f"{len(filtered_purchases)} matching purchase records"
-                )
-
-                purchase_rows = []
-
-                for purchase in filtered_purchases:
-
-                    purchase_rows.append({
-                        "Purchase ID": purchase.id,
-                        "Date": purchase.purchase_date.strftime(
-                            "%Y-%m-%d %H:%M"
-                        ),
-                        "Supplier": purchase.supplier_name,
-                        "Products": len(purchase.items),
-                        "Units": sum(
-                            int(item.quantity)
-                            for item in purchase.items
-                        ),
-                        "Total Cost": float(purchase.total_cost or 0),
-                        "Notes": purchase.notes or "",
-                    })
-
-                if purchase_rows:
-
-                    purchase_df = pd.DataFrame(purchase_rows)
-
-                    st.dataframe(
-                        purchase_df,
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-                    st.download_button(
-                        "Export purchase history CSV",
-                        data=purchase_df.to_csv(
-                            index=False
-                        ).encode("utf-8-sig"),
-                        file_name="purchase_history.csv",
-                        mime="text/csv",
-                        key="export_purchase_history",
-                    )
-
-                    st.divider()
-                    st.subheader("Purchase details")
-
-                    selected_id = st.selectbox(
-                        "Select a purchase",
-                        [
-                            purchase.id
-                            for purchase in filtered_purchases
-                        ],
-                        format_func=lambda value: f"Purchase #{value}",
-                        key="history_selected_purchase",
-                    )
-
-                    selected_purchase = next(
-                        purchase
-                        for purchase in filtered_purchases
-                        if purchase.id == selected_id
-                    )
-
-                    col1, col2, col3 = st.columns(3)
-
-                    col1.metric(
-                        "Purchase ID",
-                        f"#{selected_purchase.id}",
-                    )
-
-                    col2.metric(
-                        "Supplier",
-                        selected_purchase.supplier_name,
-                    )
-
-                    col3.metric(
-                        "Total cost",
-                        format_money(
-                            selected_purchase.total_cost,
-                            preferences,
-                        ),
-                    )
-
-                    st.write(
-                        "**Purchase date:**",
-                        selected_purchase.purchase_date.strftime(
-                            "%Y-%m-%d %H:%M"
-                        ),
-                    )
-
-                    if selected_purchase.notes:
-                        st.write("**Notes:**", selected_purchase.notes)
-
-                    detail_rows = []
-
-                    for item in selected_purchase.items:
-
-                        product = item.product
-
-                        detail_rows.append({
-                            "SKU": product.sku if product else "Unknown",
-                            "Product": (
-                                product.name if product else "Unknown product"
-                            ),
-                            "Quantity": item.quantity,
-                            "Unit Cost": float(item.unit_cost),
-                            "Total Cost": float(item.total_cost),
-                        })
-
-                    st.dataframe(
-                        pd.DataFrame(detail_rows),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-                else:
-                    st.info("No purchases match the selected filters.")
-
-        # --------------------------------------------------
-        # STOCK MOVEMENT HISTORY
-        # --------------------------------------------------
-
-        with tab_movements:
-
-            st.subheader("Stock movement history")
-
-            total_in = sum(
-                max(int(m.quantity_change), 0)
-                for m in movements
-            )
-
-            total_out = sum(
-                abs(min(int(m.quantity_change), 0))
-                for m in movements
-            )
-
-            col1, col2, col3 = st.columns(3)
-
-            col1.metric("Recorded movements", len(movements))
-            col2.metric("Units received", total_in)
-            col3.metric("Units removed", total_out)
-
-            st.divider()
-
-            if not movements:
-                st.info("No stock movements have been recorded yet.")
-
-            else:
-
-                movement_types = sorted({
-                    movement.movement_type
-                    for movement in movements
-                    if movement.movement_type
-                })
-
-                filter1, filter2, filter3 = st.columns([2, 1, 1])
-
-                movement_search = filter1.text_input(
-                    "Search movements",
-                    placeholder="Product, SKU, movement ID or notes",
-                    key="history_movement_search",
-                )
-
-                type_filter = filter2.selectbox(
-                    "Movement type",
-                    ["All types"] + movement_types,
-                    key="history_movement_type",
-                )
-
-                product_options = {
-                    f"{product.sku} - {product.name}": product.id
-                    for product in products
-                }
-
-                selected_product = filter3.selectbox(
-                    "Product",
-                    ["All products"] + list(product_options.keys()),
-                    key="history_movement_product",
-                )
-
-                c1, c2 = st.columns(2)
-
-                movement_start = c1.date_input(
-                    "Movement from",
-                    value=date.today().replace(day=1),
-                    key="history_movement_from",
-                )
-
-                movement_end = c2.date_input(
-                    "Movement to",
-                    value=date.today(),
-                    key="history_movement_to",
-                )
-
-                if movement_start > movement_end:
-                    st.error("The start date cannot be after the end date.")
-                    return
-
-                filtered_movements = []
-
-                for movement in movements:
-
-                    movement_day = movement.created_at.date()
-
-                    if not (
-                        movement_start
-                        <= movement_day
-                        <= movement_end
-                    ):
-                        continue
-
-                    if (
-                        type_filter != "All types"
-                        and movement.movement_type != type_filter
-                    ):
-                        continue
-
-                    if selected_product != "All products":
-
-                        selected_product_id = product_options[
-                            selected_product
-                        ]
-
-                        if movement.product_id != selected_product_id:
-                            continue
-
-                    if movement_search.strip():
-
-                        term = movement_search.strip().casefold()
-
-                        product = movement.product
-
-                        product_name = (
-                            product.name.casefold()
-                            if product else ""
-                        )
-
-                        product_sku = (
-                            product.sku.casefold()
-                            if product else ""
-                        )
-
-                        notes = (movement.notes or "").casefold()
-
-                        matches_id = (
-                            term.isdigit()
-                            and movement.id == int(term)
-                        )
-
-                        if not (
-                            matches_id
-                            or term in product_name
-                            or term in product_sku
-                            or term in notes
-                        ):
-                            continue
-
-                    filtered_movements.append(movement)
-
-                st.caption(
-                    f"{len(filtered_movements)} matching stock movements"
-                )
-
-                movement_rows = []
-
-                for movement in filtered_movements:
-
-                    product = movement.product
-
-                    movement_rows.append({
-                        "Movement ID": movement.id,
-                        "Date": movement.created_at.strftime(
-                            "%Y-%m-%d %H:%M"
-                        ),
-                        "Product": (
-                            product.name if product else "Unknown product"
-                        ),
-                        "SKU": product.sku if product else "",
-                        "Type": movement.movement_type,
-                        "Quantity Change": movement.quantity_change,
-                        "Stock After": movement.quantity_after,
-                        "Notes": movement.notes or "",
-                    })
-
-                if movement_rows:
-
-                    movement_df = pd.DataFrame(movement_rows)
-
-                    st.dataframe(
-                        movement_df,
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-                    st.download_button(
-                        "Export stock movement CSV",
-                        data=movement_df.to_csv(
-                            index=False
-                        ).encode("utf-8-sig"),
-                        file_name="stock_movement_history.csv",
-                        mime="text/csv",
-                        key="export_stock_history",
-                    )
-
-                else:
-                    st.info(
-                        "No stock movements match the selected filters."
-                    )
+                st.info("No product lines available.")
+
+
+@st.fragment
+def show_history(preferences=None, business_id=BUSINESS_ID):
+    st.title("Business History")
+    st.caption("Review recorded transactions and stock changes. Leave dates blank for all time.")
+    kind = st.radio("Transaction type", list(KINDS), horizontal=True, key="history_kind")
+    with SessionLocal() as db:
+        render_history(db, business_id, kind, preferences)

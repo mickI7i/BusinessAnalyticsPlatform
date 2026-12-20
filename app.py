@@ -3,7 +3,8 @@ import streamlit as st
 from database.connection import engine, SessionLocal
 from database.models import Base
 
-from modules.app_settings import get_preferences
+from modules.app_settings import BUSINESS_ID, get_preferences
+from modules.history import show_history
 
 
 from modules.dashboard import show_dashboard
@@ -37,7 +38,7 @@ initialize_tables()
 
 with SessionLocal() as db:
 
-    preferences = get_preferences(db, 1)
+    preferences = get_preferences(db, BUSINESS_ID)
 
     db.commit()
 
@@ -165,6 +166,7 @@ pages = [
     "Products",
     "Purchases",
     "Inventory",
+    "History",
     "Financial Reports",
     "Advanced Analytics",
     "Data Import",
@@ -173,6 +175,7 @@ pages = [
 
 
 page_icons = {
+    "History": "\U0001f553",
     "Dashboard": "📊",
     "Sales": "🧾",
     "Products": "📦",
@@ -186,6 +189,7 @@ page_icons = {
 
 
 albanian_pages = {
+    "History": "Historiku",
     "Dashboard": "Pasqyra",
     "Sales": "Shitjet",
     "Products": "Produktet",
@@ -233,11 +237,15 @@ elif selected_page == "Products":
 
 elif selected_page == "Purchases":
 
-    show_purchases()
+    show_purchases(preferences)
 
 elif selected_page == "Inventory":
 
     show_inventory()
+
+elif selected_page == "History":
+
+    show_history(preferences, BUSINESS_ID)
 
 elif selected_page == "Financial Reports":
 

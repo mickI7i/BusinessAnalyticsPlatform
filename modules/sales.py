@@ -3,26 +3,23 @@ import streamlit as st
 import pandas as pd
 
 from decimal import Decimal
-from datetime import datetime, date, time
-from modules.app_settings import get_preferences
+from datetime import datetime
 
 from database.connection import SessionLocal
+from modules.app_settings import BUSINESS_ID, get_preferences
+from modules.history import render_history
 from database.models import (
     Product,
     Sale,
     SaleItem,
-    StockMovement,
 )
 
 from modules.inventory_costing import (
     money,
+    post_stock,
     line_vat_amount,
-    consume_stock,
     get_inventory_settings,
 )
-
-
-BUSINESS_ID = 1
 
 
 def show_sales(preferences=None):
@@ -32,7 +29,7 @@ def show_sales(preferences=None):
 
     with SessionLocal() as db:
 
-        settings = get_inventory_settings(db, BUSINESS_ID)
+        settings = get_inventory_settings(db, BUSINESS_ID, create=False)
 
         st.info(
             f"Inventory costing method currently in use: "
@@ -207,15 +204,14 @@ def show_sales(preferences=None):
                         db.add(sale)
                         db.flush()
 
-                        for item in st.session_state.sales_cart:
+                        for line_number, item in enumerate(st.session_state.sales_cart, 1):
                             product = product_map[item["product_id"]]
                             qty = item["quantity"]
 
-                            line_cost, actual_unit_cost = consume_stock(
-                                db,
-                                product,
-                                qty,
-                                settings.costing_method
+                            line_cost, actual_unit_cost = post_stock(
+                                db, BUSINESS_ID, product, "Sale", qty,
+                                method=settings.costing_method, source_id=sale.id,
+                                line_number=line_number,
                             )
 
                             line_subtotal = (
@@ -241,17 +237,6 @@ def show_sales(preferences=None):
                                 )
                             )
 
-                            db.add(
-                                StockMovement(
-                                    business_id=BUSINESS_ID,
-                                    product_id=product.id,
-                                    movement_type="Sale",
-                                    quantity_change=-qty,
-                                    quantity_after=product.stock_quantity,
-                                    notes=f"Sale #{sale.id}"
-                                )
-                            )
-
                         db.commit()
 
                         st.session_state.sales_cart = []
@@ -270,135 +255,4 @@ def show_sales(preferences=None):
                     st.rerun()
 
         st.divider()
-
-        st.subheader("Sales History")
-
-        all_sales = db.query(Sale).filter_by(
-            business_id=BUSINESS_ID
-        ).order_by(Sale.sale_date.desc()).all()
-
-        search_col, date_col1, date_col2 = st.columns([2, 1, 1])
-
-        search_text = search_col.text_input(
-            "Search by sale ID or product"
-        )
-
-        start_date = date_col1.date_input(
-            "From",
-            value=date.today().replace(day=1),
-            key="sales_filter_from"
-        )
-
-        end_date = date_col2.date_input(
-            "To",
-            value=date.today(),
-            key="sales_filter_to"
-        )
-
-        if start_date > end_date:
-            st.error("The start date cannot be after the end date.")
-            return
-
-        filtered_sales = []
-
-        for sale in all_sales:
-
-            sale_day = sale.sale_date.date()
-
-            if not (start_date <= sale_day <= end_date):
-                continue
-
-            if search_text.strip():
-
-                term = search_text.strip().casefold()
-
-                matches_id = term.isdigit() and sale.id == int(term)
-
-                matches_product = any(
-                    term in item.product.name.casefold()
-                    or term in item.product.sku.casefold()
-                    for item in sale.items
-                )
-
-                if not matches_id and not matches_product:
-                    continue
-
-            filtered_sales.append(sale)
-
-        st.caption(f"{len(filtered_sales)} matching transactions")
-
-        if filtered_sales:
-
-            rows = []
-
-            for sale in filtered_sales:
-                rows.append({
-                    "Sale ID": sale.id,
-                    "Date": sale.sale_date.strftime("%Y-%m-%d %H:%M"),
-                    "Items": len(sale.items),
-                    "Units": sum(i.quantity for i in sale.items),
-                    "Subtotal": float(sale.subtotal),
-                    "VAT": float(sale.vat_amount),
-                    "Total": float(sale.total),
-                    "COGS": sum(
-                        i.cogs
-                        for i in sale.items
-                    )
-                })
-
-            st.dataframe(
-                pd.DataFrame(rows),
-                use_container_width=True,
-                hide_index=True
-            )
-
-            sale_ids = [sale.id for sale in filtered_sales]
-
-            selected_sale_id = st.selectbox(
-                "View transaction details",
-                sale_ids,
-                format_func=lambda value: f"Sale #{value}"
-            )
-
-            selected_sale = next(
-                sale for sale in filtered_sales
-                if sale.id == selected_sale_id
-            )
-
-            with st.expander(
-                f"Details for Sale #{selected_sale.id}",
-                expanded=True
-            ):
-
-                st.write(
-                    f"**Date:** "
-                    f"{selected_sale.sale_date.strftime('%Y-%m-%d %H:%M')}"
-                )
-
-                detail_rows = []
-
-                for item in selected_sale.items:
-                    detail_rows.append({
-                        "Product": item.product.name,
-                        "SKU": item.product.sku,
-                        "Quantity": item.quantity,
-                        "Unit Price": float(item.unit_price),
-                        "Unit Cost": float(item.cost_price),
-                        "VAT %": float(item.vat_rate),
-                        "Subtotal": float(item.subtotal),
-                        "VAT": float(item.vat_amount),
-                        "Total": float(item.total)
-                    })
-
-                st.dataframe(
-                    pd.DataFrame(detail_rows),
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                st.write(
-                    f"**Sale total:** €{selected_sale.total:,.2f}"
-                )
-
-        else:
-            st.info("No transactions match these filters.")
+        render_history(db, BUSINESS_ID, "Sales", preferences, embedded=True)

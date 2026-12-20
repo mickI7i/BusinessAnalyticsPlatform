@@ -12,7 +12,9 @@ import pandas as pd
 import streamlit as st
 
 from database.connection import SessionLocal
-from modules.inventory_costing import line_vat_amount, money
+from modules.app_settings import BUSINESS_ID
+from modules.history import records as history_records
+from modules.inventory_costing import line_vat_amount, money, post_stock
 from database.models import (
     Business,
     Expense,
@@ -21,10 +23,6 @@ from database.models import (
     SaleItem,
     StockMovement,
 )
-
-
-# Temporary default business until registration and login are implemented.
-BUSINESS_ID = 1
 
 
 IMPORT_FIELDS = {
@@ -585,7 +583,7 @@ def save_import_records(
                     category=record["category"],
                     cost_price=record["cost_price"],
                     selling_price=record["selling_price"],
-                    stock_quantity=record["stock_quantity"],
+                    stock_quantity=0,
                     low_stock_threshold=record["low_stock_threshold"],
                     is_active=True,
                 )
@@ -593,16 +591,12 @@ def save_import_records(
                 db.add(product)
                 db.flush()
 
-                if record["stock_quantity"] > 0:
-
-                    db.add(StockMovement(
-                        business_id=BUSINESS_ID,
-                        product_id=product.id,
-                        movement_type="Import",
-                        quantity_change=record["stock_quantity"],
-                        quantity_after=record["stock_quantity"],
+                if record["stock_quantity"]:
+                    post_stock(
+                        db, BUSINESS_ID, product, "Import", record["stock_quantity"],
+                        unit_cost=product.cost_price,
                         notes=f"Opening stock imported from {source_name}",
-                    ))
+                    )
 
                 imported_count += 1
 
@@ -626,6 +620,12 @@ def save_import_records(
 
         else:
 
+            # Recheck ownership at save time, even for previously validated rows.
+            owned = {pid for (pid,) in db.query(Product.id).filter_by(
+                business_id=BUSINESS_ID, is_active=True
+            )}
+            if any(row["product_id"] not in owned for row in records):
+                raise ValueError("Invalid product for this business.")
             grouped = defaultdict(list)
 
             for record in records:
@@ -731,9 +731,9 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
 
     if dataset_type == "Sales":
 
-        sales = db.query(Sale).filter_by(
-            business_id=BUSINESS_ID
-        ).order_by(Sale.sale_date, Sale.id).all()
+        sales = history_records(db, BUSINESS_ID, "Sales").order_by(None).order_by(
+            Sale.sale_date, Sale.id
+        ).all()
 
         rows = []
 
@@ -749,6 +749,7 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
                     "Quantity": item.quantity,
                     "Unit Price": float(item.unit_price),
                     "Unit Cost": float(item.cost_price),
+                    "COGS": item.cogs,
                     "VAT Rate": float(item.vat_rate),
                     "Subtotal": float(item.subtotal),
                     "VAT Amount": float(item.vat_amount),
@@ -775,9 +776,7 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
 
     # STOCK MOVEMENTS
 
-    movements = db.query(StockMovement).filter_by(
-        business_id=BUSINESS_ID
-    ).order_by(
+    movements = history_records(db, BUSINESS_ID, "Movements").order_by(None).order_by(
         StockMovement.created_at,
         StockMovement.id
     ).all()
