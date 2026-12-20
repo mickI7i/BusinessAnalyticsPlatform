@@ -4,6 +4,8 @@
 A configurable business management and analytics platform developed
 using Python, Streamlit and Microsoft SQL Server.
 
+**Existing databases require an approved [financial precision migration](FINANCIAL_PRECISION.md) before running this version.** Startup creates missing tables only. It does not upgrade existing tables.
+
 ## Project Overview
 
 BusinessAnalyticsPlatform helps businesses manage and analyse their
@@ -101,6 +103,13 @@ DB_DRIVER=ODBC Driver 18 for SQL Server
 ```
 
 Each developer should configure their own local SQL Server connection.
+
+## Verification
+
+Run `python -m unittest discover -v` from the repository root in the project environment.
+See the [financial checks](FINANCIAL_AUDIT.md) and the
+[legacy demo reconciliation guide](INVENTORY_RECONCILIATION.md).
+The reconciliation procedure applies only to a verified original demo history.
 
 ## Team Collaboration
 
