@@ -39,3 +39,17 @@ inventory_reconciliation.csv
 FINANCIAL_PRECISION_MIGRATION_REPORT.md
 *.log
 *.tmp
+
+# Local review files, business transfers and database copies
+/ui-review/
+/screenshots/
+/exports/
+/imports/
+*.csv
+*.xlsx
+*.xls
+*.sqlite
+*.sqlite3
+*.db
+*.bkp
+*.dump

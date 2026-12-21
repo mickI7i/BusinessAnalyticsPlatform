@@ -1,124 +1,57 @@
-
 # BusinessAnalyticsPlatform
 
-A configurable business management and analytics platform developed
-using Python, Streamlit and Microsoft SQL Server.
+BusinessAnalyticsPlatform connects day-to-day sales, purchasing and stock control with financial reporting and demand planning. Teams can manage several businesses from one Streamlit installation. Each signed-in user works in one business at a time.
 
-**Existing databases require an approved [financial precision migration](FINANCIAL_PRECISION.md) before running this version.** Startup never creates tables. Review the [identity migration and owner assignment](ACCESS_CONTROL.md) before deployment.
+## What users can do
 
-## Project Overview
+| Pages | Workflow |
+|---|---|
+| Products, Purchases, Inventory | Maintain a catalog, receive stock, adjust quantities, set alerts and value stock using FIFO, LIFO or Weighted Average. |
+| Sales, History | Post invoices with per-line VAT, inspect transaction details and export filtered history. |
+| Dashboard, Financial Reports | Filter metrics, configure charts, record expenses and review revenue, cost of goods sold and operating results. |
+| Advanced Analytics | Compare recorded months, inspect product demand and explore forecast scenarios. |
+| Data Import, Settings | Validate CSV or Excel files, export records and manage business preferences and memberships. |
 
-BusinessAnalyticsPlatform helps businesses manage and analyse their
-commercial and financial activities through a centralised application.
+Owners administer the business. Managers handle operations. Viewers can read reports and export matching history. See the [access matrix](ACCESS_CONTROL.md) for exact permissions.
 
-It is designed to support different business types, including retail,
-wholesale, telecommunications and digital subscription services.
+## Windows development setup
 
-## Main Features
+Use Git, PowerShell, 64-bit Python 3.14 with pip and venv (tested on 3.14.6), SQL Server with Windows Authentication, Microsoft ODBC Driver 18 for SQL Server and a SQL administration client. The app uses Streamlit, SQLAlchemy, pyodbc, python-dotenv, pandas, NumPy, Plotly and openpyxl. [requirements.txt](requirements.txt) pins the Python packages.
 
-- Product management
-- Sales and transaction recording
-- VAT calculations
-- Inventory and stock movement tracking
-- Financial reports
-- Future sales and profit forecasting
-- CSV and Excel data import and export
-- Business registration, membership roles and isolated reporting
+**Start with [SETUP.md](SETUP.md)** for cloning, SQL Server installation and an empty development database. From the repository root, create the environment once and copy the template only if you have no local configuration.
 
-## Technology Stack
-
-- Python
-- Streamlit
-- Microsoft SQL Server
-- SQLAlchemy
-- PyODBC
-- Pandas
-- NumPy
-- Plotly
-- OpenPyXL
-
-## Project Structure
-
-```text
-BusinessAnalyticsPlatform/
-│
-├── app.py
-├── requirements.txt
-├── README.md
-├── .gitignore
-│
-├── database/
-│   ├── connection.py
-│   ├── models.py
-│   └── init_db.py
-│
-├── modules/
-│   ├── dashboard.py
-│   ├── sales.py
-│   ├── products.py
-│   ├── inventory.py
-│   ├── finance.py
-│   └── future_analytics.py
-│
-├── analytics/
-├── imports/
-└── assets/
+```powershell
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-## Installation
+Fill in the server and database in `.env`. For a new database, follow [initialization and owner setup](SETUP.md#5-initialize-a-new-database) before launching. Startup does not create tables. For an existing installation, review [precision upgrades](FINANCIAL_PRECISION.md) and [identity setup](ACCESS_CONTROL.md) before starting. Preserve the existing owner and history.
 
-1. Clone the repository.
-2. Create a Python virtual environment.
-3. Install dependencies:
-
-```bash
-pip install -r requirements.txt
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1
 ```
 
-4. Install Microsoft SQL Server and the appropriate ODBC Driver.
-5. Create a database named `BusinessAnalyticsPlatform`.
-6. Create a local `.env` file containing your database connection settings.
-7. Initialise the database:
+Run the offline suite from a separate PowerShell window. Close that window afterwards to discard the temporary server override.
 
-```bash
-python -m database.init_db
+```powershell
+$env:DB_SERVER = "offline-test"
+.\.venv\Scripts\python.exe -m unittest discover -v
 ```
 
-8. Follow the approved [identity setup procedure](ACCESS_CONTROL.md) for accounts and memberships.
-9. Start the application.
+## Repository map
 
-```bash
-streamlit run app.py
-```
+| Path | Responsibility |
+|---|---|
+| `app.py`, `.streamlit/config.toml` | Streamlit entry point, authenticated routing and theme |
+| `config/settings.py` | Currency and dashboard defaults |
+| `database/` | SQL connection, business and identity models, access policy, migrations and owner CLI |
+| `modules/` | Pages, UI helpers, stock posting, reporting, forecasting, imports and exports |
+| `tests/` | Python unittest suites, isolated fixtures and Streamlit AppTest checks |
+| `.env.example` | Placeholder configuration for a local `.env` |
 
-## Database Configuration
+## Release handover
 
-The `.env` file is local and must never be committed.
+The [release test report](RELEASE_TEST_REPORT.md) records 13 passing acceptance scenarios and 82 passing regressions. It recommends controlled release. Read [architecture and limitations](ARCHITECTURE.md) before changing authorization, costing or forecasting. In particular, reconcile historical sales batches before retrying an import.
 
-Example:
-
-```dotenv
-DB_SERVER=YOUR_SQL_SERVER_INSTANCE
-DB_NAME=BusinessAnalyticsPlatform
-DB_DRIVER=ODBC Driver 18 for SQL Server
-```
-
-Each developer should configure their own local SQL Server connection.
-
-## Verification
-
-Run `python -m unittest discover -v` from the repository root in the project environment.
-See the [financial checks](FINANCIAL_AUDIT.md) and the
-[legacy demo reconciliation guide](INVENTORY_RECONCILIATION.md).
-The reconciliation procedure applies only to a verified original demo history.
-
-## Team Collaboration
-
-The project uses GitHub for version control and team collaboration.
-
-Contributors should work on separate feature branches and submit
-pull requests before changes are merged into the main branch.
-
-## Academic Project
-
-Developed as a university project.
+Use the [financial checks](FINANCIAL_AUDIT.md) when validating reports or migrating data. [Legacy demo reconciliation](INVENTORY_RECONCILIATION.md) applies only to qualifying original demo histories. Keep credentials, membership codes, data files, screenshots and backups outside Git.
