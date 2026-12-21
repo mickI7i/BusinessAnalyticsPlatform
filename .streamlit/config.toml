@@ -1,0 +1,23 @@
+[client]
+toolbarMode = "minimal"
+
+[theme]
+baseRadius = "0.55rem"
+showSidebarBorder = true
+showWidgetBorder = true
+
+[theme.light]
+primaryColor = "#4954CE"
+backgroundColor = "#F5F7FB"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#18243B"
+borderColor = "#DCE2EC"
+dataframeHeaderBackgroundColor = "#EFF2F8"
+
+[theme.dark]
+primaryColor = "#A7AFFF"
+backgroundColor = "#101521"
+secondaryBackgroundColor = "#1B2333"
+textColor = "#EDF1FA"
+borderColor = "#343F54"
+dataframeHeaderBackgroundColor = "#252E43"

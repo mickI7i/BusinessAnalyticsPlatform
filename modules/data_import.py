@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from database import access
+from modules import ui
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -857,17 +858,17 @@ def _mapping_controls(
     return mapping
 
 
-def _show_import_tab():
+def _show_import_tab(sq=False):
 
-    st.subheader("Import business records")
+    st.subheader("Zgjidhni të dhënat dhe skedarin" if sq else "Choose a dataset and file")
 
     dataset_type = st.selectbox(
-        "What type of data are you importing?",
+        "Lloji i të dhënave" if sq else "Type of data",
         list(IMPORT_FIELDS.keys()),
     )
 
     uploaded_file = st.file_uploader(
-        "Choose a CSV or Excel (.xlsx) file",
+        "Zgjidhni skedarin CSV ose Excel (.xlsx)" if sq else "Choose a CSV or Excel (.xlsx) file",
         type=["csv", "xlsx"],
         key="business_data_upload",
         help=(
@@ -880,6 +881,7 @@ def _show_import_tab():
     if uploaded_file is None:
 
         st.info(
+            "Ngarkoni një skedar për të parë dhe lidhur kolonat." if sq else
             "Upload a CSV or XLSX file to preview it "
             "and match its columns."
         )
@@ -905,7 +907,7 @@ def _show_import_tab():
 
     st.dataframe(
         source_frame.head(10),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -952,7 +954,7 @@ def _show_import_tab():
 
             st.dataframe(
                 pd.DataFrame(errors),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -1009,12 +1011,8 @@ def _show_import_tab():
                     uploaded_file.name,
                 )
 
-                st.success(
-                    f"Successfully imported {count:,} "
-                    f"{dataset_type.lower()} records into SQL Server."
-                )
-
-                st.rerun()
+                ui.confirmed(f"Rreshta të importuar · {count:,}" if sq else
+                             f"Imported {count:,} {dataset_type.lower()} records.")
 
             except Exception as exc:
 
@@ -1023,12 +1021,12 @@ def _show_import_tab():
                 )
 
 
-def _show_export_tab():
+def _show_export_tab(sq=False):
 
-    st.subheader("Export business records")
+    st.subheader("Shkarkoni të dhënat" if sq else "Download business records")
 
     dataset_type = st.selectbox(
-        "Choose records to export",
+        "Zgjidhni të dhënat për eksport" if sq else "Choose records to export",
         [
             "Products",
             "Sales",
@@ -1067,7 +1065,7 @@ def _show_export_tab():
 
     st.dataframe(
         export_frame.head(20),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -1101,23 +1099,20 @@ def _show_export_tab():
         download("Download Excel", excel_bytes, f"{safe_name}_export.xlsx")
 
 
-def show_data_import():
+def show_data_import(preferences=None):
     access.require("operate")
 
-    st.title("Data Import and Export")
-
-    st.caption(
-        "Bring existing business records into the platform "
-        "and export your stored data."
-    )
-
+    sq = (preferences or {}).get("language") == "Albanian"
+    ui.heading("Importi dhe eksporti" if sq else "Import & export",
+               "Kontrolloni tabelën para importimit ose shkarkoni të dhënat e biznesit." if sq else
+               "Check a spreadsheet before importing it or download your business records.")
     import_tab, export_tab = st.tabs([
-        "Import Data",
-        "Export Data",
+        ":material/upload: " + ("Importo" if sq else "Import data"),
+        ":material/download: " + ("Eksporto" if sq else "Export data"),
     ])
 
     with import_tab:
-        _show_import_tab()
+        _show_import_tab(sq)
 
     with export_tab:
-        _show_export_tab()
+        _show_export_tab(sq)

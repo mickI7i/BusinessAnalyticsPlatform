@@ -1,6 +1,7 @@
 """Advanced Business Analytics page."""
 
 from database import access
+from modules import ui
 from datetime import date
 
 import pandas as pd
@@ -40,11 +41,14 @@ def table(frame):
     values = frame.copy()
     for key in values.select_dtypes("floating"):
         values[key] = values[key].round(2)
-    st.dataframe(values, width="stretch", hide_index=True)
+    columns = ui.money_columns(*reports.AMOUNTS)
+    if "Month" in values and pd.api.types.is_datetime64_any_dtype(values["Month"]):
+        columns["Month"] = st.column_config.DatetimeColumn(format="MMM YYYY")
+    st.dataframe(values, width="stretch", hide_index=True, column_config=columns)
 
 
 def chart(figure):
-    st.plotly_chart(figure, width="stretch", theme="streamlit")
+    ui.plot(ui.chart_style(figure, 320))
 
 
 def metrics(frame, preferences, forecast=False):
@@ -78,7 +82,7 @@ def performance(history, preferences):
         figure = px.bar(plot, x=axis, y=reports.AMOUNTS, barmode="group")
     else:
         figure = px.line(plot, x=axis, y=reports.AMOUNTS, markers=True)
-    figure.update_layout(hovermode="x unified", yaxis_title=preferences["currency_symbol"])
+    figure.update_layout(title_text="Financial performance", hovermode="x unified", yaxis_title=preferences["currency_symbol"])
     chart(figure)
     if len(summary) > 1:
         last = summary.iloc[-1]
@@ -128,15 +132,21 @@ def product_view(lines, products, changes, start, end):
 
 
 def expense_view(history, costs):
-    chart(px.line(history, x="Month", y="Expenses", markers=True, title="Monthly expenses"))
-    if costs.empty:
+    monthly = px.line(history, x="Month", y="Expenses", markers=True, title="Monthly expenses")
+    if not costs.empty:
+        trend, breakdown = st.columns(2)
+        with trend:
+            chart(monthly)
+    else:
+        chart(monthly)
         st.info("No recorded expenses for this period.")
         return
     summary = costs.groupby("Category", as_index=False)["Expenses"].sum().sort_values(
         "Expenses", ascending=False)
     total = summary["Expenses"].sum()
     summary["Share %"] = [reports.percent(v, total) for v in summary["Expenses"]]
-    chart(px.bar(summary, x="Category", y="Expenses", title="Expense breakdown"))
+    with breakdown:
+        chart(px.bar(summary, x="Category", y="Expenses", title="Expense breakdown"))
     table(summary)
     table(reports.comparisons(history)[["Month", "Expenses", "Expenses growth %"]])
 
@@ -170,6 +180,9 @@ def demand_view(history, lines, products, horizon):
                      hover_name="Product", title="Expected units over horizon vs current stock"))
     else:
         st.warning("No active product has three months of history since its first observed sale.")
+    st.subheader("Stock coverage by product")
+    if "Potential shortage" in demand:
+        st.caption("Largest potential shortages appear first. Blank quantities indicate insufficient history.")
     table(demand)
     st.caption("Recorded sales stand in for demand. After the first sale, months without product sales count "
                "as zero. Shortage includes remaining expected sales this month and assumes no "
@@ -179,10 +192,13 @@ def demand_view(history, lines, products, horizon):
 
 def forecast_view(history, horizon, preferences):
     models, base, trials = _forecast(access.require(), history, horizon + 1)
-    st.subheader("Forecast assumptions")
+    sq = preferences.get("language") == "Albanian"
+    st.subheader("Supozimet e parashikimit" if sq else "Forecast assumptions")
+    st.caption("Lërini të dyja vlerat zero për parashikimin bazë. Ndryshimet vlejnë vetëm për muajt e ardhshëm."
+               if sq else "Leave both sliders at zero for the baseline. Changes apply to projected months only.")
     left, right = st.columns(2)
-    growth = left.slider("Monthly revenue growth adjustment (%)", -20, 30, 0)
-    inflation = right.slider("Monthly expense inflation (%)", -10, 20, 0)
+    growth = left.slider("Rritja mujore e të ardhurave (%)" if sq else "Monthly revenue growth adjustment (%)", -20, 30, 0)
+    inflation = right.slider("Rritja mujore e shpenzimeve (%)" if sq else "Monthly expense inflation (%)", -10, 20, 0)
     future = pd.date_range(history["Month"].iat[-1] + pd.offsets.MonthBegin(fc.FIRST_DISPLAYED_LEAD),
                            periods=horizon, freq="MS")
     baseline = base.iloc[1:]
@@ -191,7 +207,7 @@ def forecast_view(history, horizon, preferences):
     adjusted = growth or inflation
     st.subheader("Adjusted scenario estimates" if adjusted else "Unadjusted forecast estimates")
     metrics(estimates, preferences, forecast=True)
-    key = st.selectbox("Historical vs forecast", fc.OUTPUTS)
+    key = st.selectbox("Historiku dhe parashikimi" if sq else "Historical vs forecast", fc.OUTPUTS)
     fig = go.Figure()
     fig.add_scatter(x=history["Month"], y=history[key].astype(float),
                     mode="lines+markers", name="Closed months")
@@ -210,10 +226,11 @@ def forecast_view(history, horizon, preferences):
                    "mean fewer than 12 past errors at that lead.")
     else:
         st.caption("Ranges require unadjusted projections and at least 12 past errors per lead.")
-    fig.update_layout(hovermode="x unified", yaxis_title=key)
+    fig.update_layout(title_text=f"{key} · recorded and projected", hovermode="x unified", yaxis_title=key)
+    fig.data[1].marker.symbol = "diamond-open"
     chart(fig)
     table(estimates)
-    st.subheader("Scenario comparison")
+    st.subheader("Krahasimi i skenarëve" if sq else "Scenario comparison")
     scenarios = []
     for name, g, e in [("Downside", -10, 10), ("Selected", growth, inflation),
                        ("Upside", 10, -5)]:
@@ -221,12 +238,13 @@ def forecast_view(history, horizon, preferences):
         scenarios.append({"Scenario": name, "Growth %": g, "Inflation %": e,
                           **values[reports.AMOUNTS].sum().to_dict()})
     comparison = pd.DataFrame(scenarios)
-    chart(px.bar(comparison, x="Scenario", y="Operating Result"))
+    chart(px.bar(comparison, x="Scenario", y="Operating Result", title="Projected operating result"))
     table(comparison)
     st.caption("Monthly adjustments compound from the first displayed month. Revenue changes "
                "scale projected COGS proportionally. Units stay fixed. Gross profit = revenue "
                "less COGS. Operating result also deducts expenses.")
-    st.subheader("Models and backtesting")
+    st.subheader("Saktësia e parashikimit dhe testimi historik" if sq else "Forecast accuracy and backtesting")
+    st.caption("Smaller errors indicate closer estimates. Compare each measure at the same forecast lead.")
     st.write(" · ".join(f"{k} — {v}" for k, v in models.items()))
     st.caption("With 3–6 closed months we use the three-month mean. From seven months, "
                "we compare last month, three-month mean and nonnegative linear trend on "
@@ -255,17 +273,23 @@ def show_future_analytics(preferences=None):
     if preferences is None:
         with SessionLocal() as db:
             preferences = get_preferences(db, access.require())
-    st.title("Advanced Business Analytics")
+    sq = (preferences or {}).get("language") == "Albanian"
+    ui.heading("Analitika e avancuar" if sq else "Advanced analytics",
+               "Krahasoni rezultatet dhe shqyrtoni skenarët e ardhshëm." if sq else
+               "Compare recorded performance and explore future scenarios.")
     revision = data_revision()
     history, lines, costs = _report(access.require(), revision)
     if history.empty:
-        st.warning("There is no historical data available.")
+        st.info("Nuk ka ende të dhëna." if sq else "Analytics will appear once the business has recorded sales or expenses.")
         return
-    section = st.radio("Explore", ["Performance", "Products & inventory", "Expenses",
-                                   "Forecast", "Demand & shortages"], horizontal=True)
+    sections = {"Performance": "Rezultatet", "Products & inventory": "Produkte dhe inventar",
+                "Expenses": "Shpenzimet", "Forecast": "Parashikimi", "Demand & shortages": "Kërkesa dhe mungesat"}
+    section = st.radio("Analiza" if sq else "Explore", ["Performance", "Products & inventory", "Expenses",
+                                   "Forecast", "Demand & shortages"], horizontal=True,
+                       format_func=lambda key: sections[key] if sq else key, key="analysis_sections")
     today = date.today()
     if section in ("Forecast", "Demand & shortages"):
-        horizon = st.selectbox("Forecast horizon (months)", fc.HORIZONS, index=1)
+        horizon = st.selectbox("Periudha e parashikimit (muaj)" if sq else "Forecast horizon (months)", fc.HORIZONS, index=1)
         try:
             training = fc.training_window(history, today)
         except ValueError as exc:
@@ -293,7 +317,7 @@ def show_future_analytics(preferences=None):
     months = history["Month"].tolist()
     start, end = months[0], months[-1]
     if len(months) > 1:
-        start, end = st.select_slider("Reporting period", months, value=(start, end),
+        start, end = st.select_slider("Periudha e raportimit" if sq else "Reporting period", months, value=(start, end),
                                       format_func=lambda d: d.strftime("%b %Y"))
     selected = history[history["Month"].between(start, end)]
     if not selected["Recorded"].all():

@@ -1,5 +1,6 @@
 """Read-only transaction history shared by navigation and operational screens."""
 from database import access
+from modules import ui
 import csv
 import io
 from datetime import date, datetime, time, timedelta
@@ -170,15 +171,17 @@ def metrics(query, kind, preferences):
 
 
 def render_history(db, business_id, kind, preferences, *, embedded=False):
+    sq = (preferences or {}).get("language") == "Albanian"
     key = f"history_{business_id}_{kind}_{embedded}"
     if embedded:
         st.subheader({"Sales": "Sales History", "Purchases": "Purchase History",
                       "Movements": "Stock Movement History"}[kind])
     left, middle, right = st.columns([2, 1, 1])
-    search = left.text_input("Search", placeholder="SKU, product, #ID, supplier or notes",
+    search = left.text_input("Kërko" if sq else "Search", icon=":material/search:",
+                             placeholder="SKU, produkt, #ID, furnizues" if sq else "SKU, product, #ID, supplier or notes",
                              key=key + "_term")
-    start = middle.date_input("From", value=None, key=key + "_from")
-    end = right.date_input("To", value=None, key=key + "_to")
+    start = middle.date_input("Nga" if sq else "From", value=None, key=key + "_from")
+    end = right.date_input("Deri" if sq else "To", value=None, key=key + "_to")
     if start and end and start > end:
         st.error("The start date cannot be after the end date.")
         return
@@ -214,16 +217,17 @@ def render_history(db, business_id, kind, preferences, *, embedded=False):
         column.metric(label, value)
     count = stats[kind]
     if not count:
-        st.info("No records match these filters.")
+        st.info("Nuk ka rezultate. Ndryshoni filtrat." if sq else "No records match. Try clearing the dates or search term.")
         return
 
     pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
     page = 1
     if pages > 1:
-        page = st.number_input(f"Page of {pages}", 1, pages, 1, key=key + "_page")
+        page = st.number_input(f"Page of {pages}", 1, pages, 1, key=key + "_page", width=170)
     batch = query.offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all()
-    st.dataframe([summary_row(record) for record in batch], hide_index=True, width="stretch")
-    if st.button("Prepare matching records (CSV)", key=key + "_csv"):
+    st.dataframe([summary_row(record) for record in batch], hide_index=True, width="stretch",
+                 column_config=ui.money_columns("Subtotal", "VAT", "Total", "COGS", "Total cost"))
+    if st.button("Përgatit CSV" if sq else "Prepare matching records (CSV)", icon=":material/download:", key=key + "_csv"):
         download("Download CSV", export_csv(business_id, kind, **filters),
                  f"{kind.lower()}_history.csv")
     if kind == "Movements":
@@ -251,8 +255,13 @@ def render_history(db, business_id, kind, preferences, *, embedded=False):
 
 def show_history(preferences=None, business_id=None):
     business_id = access.require("read", business_id)
-    st.title("Business History")
-    st.caption("Review recorded transactions and stock changes. Leave dates blank for all time.")
-    kind = st.radio("Transaction type", list(KINDS), horizontal=True, key="history_kind")
+    sq = (preferences or {}).get("language") == "Albanian"
+    ui.heading("Historiku i transaksioneve" if sq else "Transaction history",
+               "Kërkoni shitje, blerje dhe lëvizje të stokut. Lini datat bosh për të gjithë periudhën." if sq else
+               "Find sales, purchases and stock changes. Leave dates blank to search all time.")
+    labels = {"Sales": "Shitjet", "Purchases": "Blerjet", "Movements": "Lëvizjet e stokut"}
+    kind = st.radio("Lloji i transaksionit" if sq else "Transaction type", list(KINDS),
+                    format_func=lambda item: labels[item] if sq else item,
+                    horizontal=True, key="history_kind")
     with SessionLocal() as db:
         render_history(db, business_id, kind, preferences)

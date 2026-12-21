@@ -5,19 +5,17 @@ from __future__ import annotations
 from database import access
 from decimal import Decimal
 from datetime import date, datetime, timedelta
-from html import escape
+from modules import ui
 
 import pandas as pd
 import plotly.express as px
-import plotly.io as pio
 import streamlit as st
-import streamlit.components.v1 as components
 from sqlalchemy.orm import selectinload
 
 from database.connection import SessionLocal, data_revision
 from database.models import Sale, SaleItem, Expense, Product
 from modules.inventory_costing import money
-from modules.app_settings import get_preferences, save_preferences
+from modules.app_settings import get_preferences, save_preferences, tr, format_money
 
 CHART_OPTIONS = [
     "Revenue trend",
@@ -183,7 +181,6 @@ def _make_charts(frames, selected, count):
             y="Revenue",
             markers=True,
             title="Revenue over time",
-            template="plotly_white",
         )
 
         revenue_chart.update_traces(
@@ -200,7 +197,6 @@ def _make_charts(frames, selected, count):
             y=["Revenue", "COGS", "Gross Profit"],
             barmode="group",
             title="Monthly financial performance",
-            template="plotly_white",
         )
 
     if "Top products" in names:
@@ -211,7 +207,6 @@ def _make_charts(frames, selected, count):
             orientation="h",
             title="Top products by revenue",
             hover_data=["Units"],
-            template="plotly_white",
         )
 
     if "Revenue by category" in names:
@@ -221,7 +216,6 @@ def _make_charts(frames, selected, count):
             values="Revenue",
             hole=0.55,
             title="Revenue by category",
-            template="plotly_white",
         )
 
     if "Expenses by category" in names:
@@ -231,7 +225,6 @@ def _make_charts(frames, selected, count):
             values="Expenses",
             hole=0.55,
             title="Expenses by category",
-            template="plotly_white",
         )
 
     if "Sales by weekday" in names:
@@ -243,7 +236,6 @@ def _make_charts(frames, selected, count):
             category_orders={
                 "Weekday": frames["Sales by weekday"]["Weekday"].tolist()
             },
-            template="plotly_white",
         )
 
     if "VAT breakdown" in names:
@@ -252,7 +244,6 @@ def _make_charts(frames, selected, count):
             x="VAT rate",
             y="VAT collected",
             title="VAT collected by rate",
-            template="plotly_white",
         )
 
     if "Inventory levels" in names:
@@ -263,120 +254,55 @@ def _make_charts(frames, selected, count):
             orientation="h",
             color="Status",
             title="Current inventory levels",
-            template="plotly_white",
         )
 
     for figure in charts.values():
-        figure.update_layout(
-            height=350,
-            margin=dict(l=15, r=15, t=55, b=20),
-            font=dict(family="Arial, sans-serif", size=12),
-            legend_title_text="",
-            hoverlabel=dict(
-                bgcolor="white",
-                font_size=13,
-            ),
-        )
-
+        ui.chart_style(figure, 265)
+        figure.update_xaxes(title_text=None)
+        figure.update_yaxes(title_text=None)
     return {name: charts[name] for name in names}
 
 
-def _render_carousel(charts):
-    if not charts:
-        st.info("There are no charts available for this period.")
+def _render_charts(charts, layout, sq):
+    items = list(charts.items())
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.subheader("Grafikët" if sq else "Performance", anchor=False, width="stretch")
+        if layout == "Horizontal carousel" and len(items) > 2:
+            pages = (len(items) + 1) // 2
+            page = st.session_state.get("chart_page", 0) % pages
+            if st.button("Mbrapa" if sq else "Previous", icon=":material/chevron_left:"):
+                page = (page - 1) % pages
+            with st.container(width="content"):
+                counter = st.empty()
+            if st.button("Para" if sq else "Next", icon=":material/chevron_right:", icon_position="right"):
+                page = (page + 1) % pages
+            counter.caption(f"{page + 1} / {pages}")
+            st.session_state["chart_page"] = page
+            items = items[page * 2:page * 2 + 2]
+
+    if not items:
+        st.info("Zgjidhni grafikë me të dhëna për këtë periudhë." if sq else
+                "No charts to show. Choose charts in Customize or try another reporting period.")
         return
+    per_row = 2 if layout in ("Horizontal carousel", "Two columns") else 1
+    for index in range(0, len(items), per_row):
+        row = items[index:index + per_row]
+        with st.container(key=f"carousel_{index}" if layout == "Horizontal carousel" else None):
+            columns = st.columns(len(row))
+        for column, (name, figure) in zip(columns, row):
+            with column:
+                if layout == "One column":
+                    figure.update_layout(height=360)
+                elif layout == "Compact":
+                    figure.update_layout(height=215)
+                ui.plot(figure, key=f"dashboard_{name}", title=CHART_SQ[name] if sq else None)
 
-    fragments = []
 
-    for index, (name, figure) in enumerate(charts.items()):
-        chart_html = pio.to_html(
-            figure,
-            full_html=False,
-            include_plotlyjs="cdn" if index == 0 else False,
-            config={
-                "displayModeBar": True,
-                "responsive": True,
-            },
-        )
-
-        fragments.append(
-            '<section class="chart-card">'
-            '<div class="chart-label">'
-            + escape(name)
-            + "</div>"
-            + chart_html
-            + "</section>"
-        )
-
-    page = """
-    <!doctype html>
-    <html>
-    <head>
-    <meta charset="utf-8">
-    <style>
-        * {
-            box-sizing: border-box;
-        }
-
-        body {
-            margin: 0;
-            font-family: Arial, sans-serif;
-            background: transparent;
-        }
-
-        .rail {
-            display: flex;
-            gap: 16px;
-            overflow-x: auto;
-            overflow-y: hidden;
-            padding: 8px 4px 18px;
-            scroll-snap-type: x mandatory;
-            scrollbar-width: thin;
-            -webkit-overflow-scrolling: touch;
-        }
-
-        .chart-card {
-            flex: 0 0 min(520px, 86vw);
-            min-width: 360px;
-            scroll-snap-align: start;
-            border: 1px solid rgba(128,128,128,.22);
-            border-radius: 16px;
-            padding: 12px;
-            background: rgba(128,128,128,.035);
-            box-shadow: 0 3px 14px rgba(0,0,0,.035);
-        }
-
-        .chart-label {
-            font-size: 13px;
-            font-weight: 700;
-            padding: 2px 6px 8px;
-        }
-
-        .rail::-webkit-scrollbar {
-            height: 8px;
-        }
-
-        .rail::-webkit-scrollbar-thumb {
-            background: rgba(128,128,128,.45);
-            border-radius: 8px;
-        }
-
-        @media(max-width: 600px) {
-            .chart-card {
-                min-width: 88vw;
-            }
-        }
-    </style>
-    </head>
-    <body>
-        <div class="rail">
-    """ + "".join(fragments) + """
-        </div>
-    </body>
-    </html>
-    """
-
-    components.html(page, height=430, scrolling=False)
+CHART_SQ = dict(zip(CHART_OPTIONS, [
+    "Ecuria e të ardhurave", "Fitimi mujor", "Produktet kryesore",
+    "Të ardhurat sipas kategorisë", "Shpenzimet sipas kategorisë",
+    "Shitjet sipas ditës", "TVSH sipas normës", "Gjendja e inventarit",
+]))
 
 
 def _period_queries(db, business_id, start_date, end_date):
@@ -514,11 +440,13 @@ def show_dashboard(preferences=None):
         with SessionLocal() as db:
             preferences = get_preferences(db, access.require())
 
-    st.title("Business Overview")
-    st.caption(
-        "Monitor sales, profitability, expenses and inventory "
-        "from one place."
-    )
+    language = preferences.get("language", "English")
+    sq = language == "Albanian"
+    with st.container(key="overview_tools"):
+        title, period_control, appearance = st.columns([3, 1.2, 1.1], vertical_alignment="center")
+    with title:
+        ui.heading(tr("dashboard", language),
+                   "Shitjet, fitimi dhe inventari" if sq else "Sales, profitability and current stock")
 
     today = date.today()
 
@@ -532,9 +460,13 @@ def show_dashboard(preferences=None):
         "Custom range",
     ]
 
-    period = st.selectbox(
-        "Reporting period",
-        period_options,
+    period_labels = dict(zip(period_options, ["Gjithë periudha", "Ky muaj", "Muaji i kaluar",
+                                              "3 muajt e fundit", "6 muajt e fundit",
+                                              "Ky vit", "Periudhë e zgjedhur"]))
+    period = period_control.selectbox(
+        tr("period", language), label_visibility="collapsed", icon=":material/calendar_month:",
+        format_func=lambda p: period_labels[p] if sq else p,
+        options=period_options,
         key="dashboard_period",
     )
 
@@ -566,51 +498,57 @@ def show_dashboard(preferences=None):
         col1, col2 = st.columns(2)
 
         start_date = col1.date_input(
-            "From",
+            "Nga" if sq else "From",
             value=today.replace(day=1),
             key="dashboard_from",
         )
 
         end_date = col2.date_input(
-            "To",
+            "Deri" if sq else "To",
             value=today,
             key="dashboard_to",
         )
 
         if start_date > end_date:
-            st.error("The start date cannot be after the end date.")
+            st.error("Data e fillimit duhet të jetë para datës së fundit ose e njëjtë me të." if sq else "The start date cannot be after the end date.")
             return
 
     data = _load_dashboard(access.require(), start_date, end_date, data_revision())
 
-    st.divider()
+    def amount(key):
+        return format_money(data[key], preferences)
 
-    st.subheader("Sales performance")
+    with st.container(key="primary_stats"):
+        cards = st.columns(4)
+        for col, (key, label, tone, icon) in zip(cards, [
+            ("revenue", "Net revenue", "revenue", "payments"),
+            ("gross_profit", "Gross profit", "profit", "trending_up"),
+            ("expense_total", "Expenses", "cost", "receipt_long"),
+            ("operating_result", "Operating result", "profit", "account_balance_wallet"),
+        ]):
+            if sq:
+                label = tr("expenses" if key == "expense_total" else key, language)
+            if data[key] < 0:
+                tone, icon = "loss", "trending_down" if key == "gross_profit" else icon
+            ui.metric(col, label, amount(key), tone, icon)
 
-    k1, k2, k3, k4 = st.columns(4)
-
-    k1.metric("Net revenue", _money(data['revenue']))
-    k2.metric("Transactions", f"{data['transactions']:,}")
-    k3.metric("Units sold", f"{data['units']:,}")
-    k4.metric("Average sale", _money(data['average_sale']))
-
-    st.subheader("Financial performance")
-
-    k1, k2, k3, k4 = st.columns(4)
-
-    k1.metric("COGS", _money(data['cogs']))
-    k2.metric("Gross profit", _money(data['gross_profit']))
-    k3.metric("Expenses", _money(data['expense_total']))
-    k4.metric("Operating result", _money(data['operating_result']))
-
-    k1, k2 = st.columns(2)
-
-    k1.metric("VAT collected", _money(data['vat']))
-    k2.metric("Inventory value (cost estimate)", _money(data['inventory_value']))
-
-    st.divider()
-
-    st.subheader("Dashboard charts")
+    with st.container(key="secondary_stats"):
+        for col, (label, value) in zip(st.columns(6), [
+            ("transactions", f"{data['transactions']:,}"), ("units_sold", f"{data['units']:,}"),
+            ("average_sale", amount("average_sale")), ("cogs", amount("cogs")),
+            ("vat", amount("vat")), ("inventory_value", amount("inventory_value")),
+        ]):
+            if label == "inventory_value":
+                name = "Inventari (vlerësim)" if sq else "Stock estimate"
+            elif label == "cogs":
+                name = "Kosto e shitjeve" if sq else "COGS"
+            else:
+                name = tr(label, language)
+            col.metric(name, value, help={
+                "inventory_value": "Sasia aktuale × kostoja e listuar" if sq else
+                                   "Current units at listed cost. See Inventory for layer values.",
+                "cogs": tr("cogs", language),
+            }.get(label))
 
     saved_charts = preferences.get(
         "dashboard_charts",
@@ -620,10 +558,12 @@ def show_dashboard(preferences=None):
     if not isinstance(saved_charts, list):
         saved_charts = CHART_OPTIONS
 
-    with st.form("dashboard_appearance"):
+    with appearance.popover("Personalizo" if sq else "Customize", icon=":material/tune:",
+                            width="stretch"), st.form("dashboard_appearance"):
         selected_charts = st.multiselect(
-            "Choose the charts you want to see",
-            CHART_OPTIONS,
+            "Grafikët e zgjedhur" if sq else "Selected charts",
+            format_func=lambda name: CHART_SQ[name] if sq else name,
+            options=CHART_OPTIONS,
             default=[
                 chart for chart in saved_charts
                 if chart in CHART_OPTIONS
@@ -659,18 +599,20 @@ def show_dashboard(preferences=None):
         control1, control2 = st.columns(2)
 
         layout = control1.selectbox(
-            "Chart layout",
-            layout_options,
+            "Paraqitja" if sq else "Chart layout",
+            format_func=lambda name: ["Karusel horizontal", "Dy kolona", "Një kolonë", "Kompakte"][
+                layout_options.index(name)] if sq else name,
+            options=layout_options,
             index=layout_options.index(current_layout),
             key="dashboard_layout_selection",
         )
 
         chart_count = control2.selectbox(
-            "Number of charts",
+            "Numri i grafikëve" if sq else "Number of charts",
             count_options,
             index=count_options.index(current_count),
             format_func=lambda value: (
-                "All selected charts"
+                ("Të gjithë" if sq else "All selected charts")
                 if value == "All"
                 else str(value)
             ),
@@ -678,8 +620,15 @@ def show_dashboard(preferences=None):
         )
 
         apply, save = st.columns(2)
-        apply.form_submit_button("Apply appearance")
-        save_appearance = save.form_submit_button("Save dashboard appearance", type="primary", disabled=not access.allowed("admin"))
+        applied = apply.form_submit_button("Zbato" if sq else "Apply appearance")
+        save_appearance = save.form_submit_button(
+            "Ruaj pamjen" if sq else "Save dashboard appearance",
+            type="primary", disabled=not access.allowed("admin"))
+        st.caption("Vetëm pronarët mund ta ruajnë pamjen për biznesin." if sq else
+                   "Apply for this session. Only owners can save the layout for everyone.")
+
+    if applied or save_appearance:
+        st.session_state["chart_page"] = 0
 
     if save_appearance:
         updated = dict(preferences)
@@ -692,61 +641,28 @@ def show_dashboard(preferences=None):
 
         with SessionLocal.begin() as db:
             save_preferences(db, updated, access.require())
-        st.success("Dashboard preferences saved.")
+        st.success("Pamja u ruajt për biznesin." if sq else "Dashboard layout saved for this business.")
 
     chosen = _make_charts(data["frames"], selected_charts, chart_count)
 
-    if layout == "Horizontal carousel":
-        _render_carousel(chosen)
+    with st.container(key="chart_panel"):
+        _render_charts(chosen, layout, sq)
 
-    elif layout == "One column":
-        for name, figure in chosen.items():
-            st.plotly_chart(
-                figure,
-                use_container_width=True,
-                key=f"dashboard_{name}",
-            )
-
-    elif layout == "Compact":
-        for name, figure in chosen.items():
-            figure.update_layout(height=260)
-
-            st.plotly_chart(
-                figure,
-                use_container_width=True,
-                key=f"dashboard_{name}",
-            )
-
-    else:
-        chart_items = list(chosen.items())
-
-        for index in range(0, len(chart_items), 2):
-            columns = st.columns(2)
-
-            for column, (name, figure) in zip(
-                columns,
-                chart_items[index:index + 2],
-            ):
-                with column:
-                    st.plotly_chart(
-                        figure,
-                        use_container_width=True,
-                        key=f"dashboard_{name}",
-                    )
-
-    st.divider()
-
-    st.subheader("Recent transactions")
+    st.subheader("Transaksionet e fundit" if sq else "Recent transactions", anchor=False)
 
     if not data["recent"].empty:
-        st.dataframe(data["recent"], use_container_width=True, hide_index=True)
+        st.dataframe(data["recent"], width="stretch", hide_index=True, height="content",
+                     column_config={
+                         "Sale ID": "Shitja" if sq else "Sale ID",
+                         "Date": "Data" if sq else "Date & time",
+                         **{key: st.column_config.NumberColumn(
+                             label if sq else key, format="%.2f")
+                            for key, label in [("Subtotal", "Nëntotali"), ("VAT", "TVSH"), ("Total", "Totali")]}
+                     })
     else:
-        st.info("No sales have been recorded for the selected period.")
+        st.info("Nuk ka shitje për këtë periudhë." if sq else "No sales recorded for this period.")
 
     low_stock = data["low_stock"]
     if not low_stock.empty:
-        st.warning(
-            f"{len(low_stock)} product(s) are at or below "
-            "their low-stock threshold."
-        )
-        st.dataframe(low_stock, use_container_width=True, hide_index=True)
+        ui.low_stock_notice(len(low_stock), sq)
+        st.dataframe(low_stock, width="stretch", hide_index=True)

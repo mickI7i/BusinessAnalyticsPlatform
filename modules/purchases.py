@@ -1,5 +1,6 @@
 
 from database import access
+from modules import ui
 import streamlit as st
 
 from datetime import datetime
@@ -22,8 +23,11 @@ from modules.inventory_costing import (
 def show_purchases(preferences=None):
     access.require("operate")
 
-    st.title("Purchases & Suppliers")
-    st.caption("Record supplier purchases and automatically update inventory.")
+    sq = (preferences or {}).get("language") == "Albanian"
+    symbol = (preferences or {}).get("currency_symbol", "€")
+    ui.heading("Blerjet" if sq else "Purchases",
+               "Regjistroni furnizimet dhe shikoni historikun e blerjeve." if sq else
+               "Record deliveries from suppliers and review purchase history.")
 
     with SessionLocal() as db:
 
@@ -33,21 +37,22 @@ def show_purchases(preferences=None):
         ).order_by(Product.name).all()
 
         if not products:
-            st.warning("Add products before recording purchases.")
+            st.warning("Open Products to add your first item before recording a purchase.")
             return
 
         product_options = {
             f"{p.sku} - {p.name}": p.id for p in products
         }
 
-        st.subheader("Record a Purchase")
+        st.subheader("Blerje e re" if sq else "New purchase")
 
         with st.form("purchase_form"):
 
-            supplier = st.text_input("Supplier Name")
+            left, right = st.columns(2)
+            supplier = left.text_input("Furnizuesi" if sq else "Supplier name")
 
-            selected_label = st.selectbox(
-                "Product",
+            selected_label = right.selectbox(
+                "Produkti" if sq else "Product",
                 list(product_options.keys())
             )
 
@@ -59,24 +64,24 @@ def show_purchases(preferences=None):
             col1, col2 = st.columns(2)
 
             quantity = col1.number_input(
-                "Quantity Purchased",
+                "Sasia e blerë" if sq else "Quantity purchased",
                 min_value=1,
                 value=1,
                 step=1
             )
 
             unit_cost = col2.number_input(
-                "Purchase Cost per Unit (€)",
+                f"Kostoja e blerjes për njësi ({symbol})" if sq else f"Purchase Cost per Unit ({symbol})",
                 min_value=0.0,
                 value=float(product.cost_price),
                 step=0.50,
                 format="%.2f"
             )
 
-            notes = st.text_input("Notes (optional)")
+            notes = st.text_input("Shënime (opsionale)" if sq else "Notes (optional)")
 
             submitted = st.form_submit_button(
-                "Save Purchase",
+                "Ruaj blerjen" if sq else "Save Purchase",
                 type="primary"
             )
 
@@ -121,11 +126,11 @@ def show_purchases(preferences=None):
 
                         db.commit()
 
-                        st.success(
+                        ui.confirmed(
+                            f"Blerja nr. {purchase.id} u ruajt. Sasia e shtuar në stok · {quantity}" if sq else
                             f"Purchase #{purchase.id} saved. "
                             f"{quantity} units added to stock."
                         )
-                        st.rerun()
 
                     except Exception as error:
                         db.rollback()
