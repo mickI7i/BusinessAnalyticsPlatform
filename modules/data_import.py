@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+from database import access
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -12,8 +13,8 @@ import pandas as pd
 import streamlit as st
 
 from database.connection import SessionLocal
-from modules.app_settings import BUSINESS_ID
-from modules.history import records as history_records
+from modules.history import records as history_records, _csv_value
+from modules.downloads import download
 from modules.inventory_costing import line_vat_amount, money, post_stock
 from database.models import (
     Business,
@@ -218,7 +219,7 @@ def suggest_column_mapping(
 
 def _existing_product_maps(db):
     products = db.query(Product).filter_by(
-        business_id=BUSINESS_ID,
+        business_id=access.require(),
         is_active=True,
     ).all()
 
@@ -237,6 +238,7 @@ def validate_import_rows(
     mapping: dict[str, str | None],
 ):
     """Validate imported rows and return valid records and errors."""
+    access.require("operate")
 
     config = IMPORT_FIELDS[dataset_type]
 
@@ -265,7 +267,7 @@ def validate_import_rows(
 
     elif dataset_type == "Products":
         existing_skus = db.query(Product.sku).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).all()
 
         product_by_sku = {
@@ -275,7 +277,7 @@ def validate_import_rows(
 
     elif dataset_type == "Expenses":
         existing_expenses = db.query(Expense).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).all()
 
         existing_expense_keys = {
@@ -555,14 +557,15 @@ def save_import_records(
     source_name: str,
 ) -> int:
     """Save a validated import batch in one transaction."""
+    access.require("operate")
 
     business = db.query(Business).filter_by(
-        id=BUSINESS_ID
+        id=access.require()
     ).first()
 
     if business is None:
         raise ValueError(
-            "The default business (ID 1) does not exist. "
+            "Business unavailable. "
             "Run database initialization first."
         )
 
@@ -577,7 +580,7 @@ def save_import_records(
             for record in records:
 
                 product = Product(
-                    business_id=BUSINESS_ID,
+                    business_id=access.require(),
                     sku=record["sku"],
                     name=record["name"],
                     category=record["category"],
@@ -593,7 +596,7 @@ def save_import_records(
 
                 if record["stock_quantity"]:
                     post_stock(
-                        db, BUSINESS_ID, product, "Import", record["stock_quantity"],
+                        db, access.require(), product, "Import", record["stock_quantity"],
                         unit_cost=product.cost_price,
                         notes=f"Opening stock imported from {source_name}",
                     )
@@ -607,7 +610,7 @@ def save_import_records(
             for record in records:
 
                 db.add(Expense(
-                    business_id=BUSINESS_ID,
+                    business_id=access.require(),
                     description=record["description"],
                     category=record["category"],
                     amount=record["amount"],
@@ -622,7 +625,7 @@ def save_import_records(
 
             # Recheck ownership at save time, even for previously validated rows.
             owned = {pid for (pid,) in db.query(Product.id).filter_by(
-                business_id=BUSINESS_ID, is_active=True
+                business_id=access.require(), is_active=True
             )}
             if any(row["product_id"] not in owned for row in records):
                 raise ValueError("Invalid product for this business.")
@@ -663,7 +666,7 @@ def save_import_records(
                 )
 
                 sale = Sale(
-                    business_id=BUSINESS_ID,
+                    business_id=access.require(),
                     sale_date=sale_lines[0]["sale_date"],
                     subtotal=subtotal,
                     vat_amount=vat_amount,
@@ -706,13 +709,14 @@ def save_import_records(
 
 
 def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
+    access.require("operate")
 
     # PRODUCTS
 
     if dataset_type == "Products":
 
         products = db.query(Product).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).order_by(Product.id).all()
 
         return pd.DataFrame([{
@@ -731,7 +735,7 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
 
     if dataset_type == "Sales":
 
-        sales = history_records(db, BUSINESS_ID, "Sales").order_by(None).order_by(
+        sales = history_records(db, access.require(), "Sales").order_by(None).order_by(
             Sale.sale_date, Sale.id
         ).all()
 
@@ -763,7 +767,7 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
     if dataset_type == "Expenses":
 
         expenses = db.query(Expense).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).order_by(Expense.expense_date, Expense.id).all()
 
         return pd.DataFrame([{
@@ -776,7 +780,7 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
 
     # STOCK MOVEMENTS
 
-    movements = history_records(db, BUSINESS_ID, "Movements").order_by(None).order_by(
+    movements = history_records(db, access.require(), "Movements").order_by(None).order_by(
         StockMovement.created_at,
         StockMovement.id
     ).all()
@@ -1069,6 +1073,7 @@ def _show_export_tab():
 
     safe_name = dataset_type.lower().replace(" ", "_")
 
+    export_frame = export_frame.map(_csv_value)
     csv_bytes = export_frame.to_csv(
         index=False
     ).encode("utf-8-sig")
@@ -1090,40 +1095,20 @@ def _show_export_tab():
 
     col1, col2 = st.columns(2)
 
-    col1.download_button(
-        "Download CSV",
-        data=csv_bytes,
-        file_name=f"{safe_name}_export.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-    col2.download_button(
-        "Download Excel",
-        data=excel_bytes,
-        file_name=f"{safe_name}_export.xlsx",
-        mime=(
-            "application/vnd.openxmlformats-officedocument."
-            "spreadsheetml.sheet"
-        ),
-        use_container_width=True,
-    )
+    with col1:
+        download("Download CSV", csv_bytes, f"{safe_name}_export.csv")
+    with col2:
+        download("Download Excel", excel_bytes, f"{safe_name}_export.xlsx")
 
 
 def show_data_import():
+    access.require("operate")
 
     st.title("Data Import and Export")
 
     st.caption(
         "Bring existing business records into the platform "
         "and export your stored data."
-    )
-
-    st.warning(
-        "This prototype currently imports and exports records "
-        "for the default business (ID 1). Business registration, "
-        "account selection and full multi-business access controls "
-        "are still planned."
     )
 
     import_tab, export_tab = st.tabs([

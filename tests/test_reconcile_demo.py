@@ -6,7 +6,7 @@ from decimal import Decimal as D
 from sqlalchemy import event
 
 from tests.test_financial_audit import fixture
-from database.connection import SessionLocal
+from database.connection import MaintenanceSession as SessionLocal
 from database.models import (
     Business, BusinessSettings, Product, Purchase, PurchaseItem, Sale, SaleItem,
     StockMovement, InventoryCostLayer,

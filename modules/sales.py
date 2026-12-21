@@ -1,4 +1,5 @@
 
+from database import access
 import streamlit as st
 import pandas as pd
 
@@ -6,7 +7,7 @@ from decimal import Decimal
 from datetime import datetime
 
 from database.connection import SessionLocal
-from modules.app_settings import BUSINESS_ID, get_preferences
+from modules.app_settings import get_preferences
 from modules.history import render_history
 from database.models import (
     Product,
@@ -23,13 +24,14 @@ from modules.inventory_costing import (
 
 
 def show_sales(preferences=None):
+    access.require("operate")
 
     st.title("Sales Management")
     st.caption("Create transactions and review your sales history.")
 
     with SessionLocal() as db:
 
-        settings = get_inventory_settings(db, BUSINESS_ID, create=False)
+        settings = get_inventory_settings(db, access.require(), create=False)
 
         st.info(
             f"Inventory costing method currently in use: "
@@ -37,7 +39,7 @@ def show_sales(preferences=None):
         )
 
         products = db.query(Product).filter_by(
-            business_id=BUSINESS_ID,
+            business_id=access.require(),
             is_active=True
         ).order_by(Product.name).all()
 
@@ -80,7 +82,7 @@ def show_sales(preferences=None):
 
             with col3:
                 if preferences is None:
-                    preferences = get_preferences(db, BUSINESS_ID)
+                    preferences = get_preferences(db, access.require())
                 vat_options = [0, 8 , 18]
 
                 default_vat = int (
@@ -194,7 +196,7 @@ def show_sales(preferences=None):
                                 )
 
                         sale = Sale(
-                            business_id=BUSINESS_ID,
+                            business_id=access.require(),
                             sale_date=datetime.now(),
                             subtotal=money(subtotal),
                             vat_amount=money(vat_total),
@@ -209,7 +211,7 @@ def show_sales(preferences=None):
                             qty = item["quantity"]
 
                             line_cost, actual_unit_cost = post_stock(
-                                db, BUSINESS_ID, product, "Sale", qty,
+                                db, access.require(), product, "Sale", qty,
                                 method=settings.costing_method, source_id=sale.id,
                                 line_number=line_number,
                             )
@@ -255,4 +257,4 @@ def show_sales(preferences=None):
                     st.rerun()
 
         st.divider()
-        render_history(db, BUSINESS_ID, "Sales", preferences, embedded=True)
+        render_history(db, access.require(), "Sales", preferences, embedded=True)

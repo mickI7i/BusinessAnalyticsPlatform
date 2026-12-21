@@ -6,6 +6,7 @@ from uuid import uuid4
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
+from database.access import TenantSession
 
 
 load_dotenv()
@@ -41,10 +42,14 @@ connection_url = (
 
 engine = create_engine(
     connection_url,
+    hide_parameters=True,
     pool_pre_ping=True
 )
 
+# CLI maintenance and identity services only. Pages use TenantSession.
+MaintenanceSession = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
 SessionLocal = sessionmaker(
+    class_=TenantSession,
     bind=engine,
     autoflush=False,
     autocommit=False,
@@ -61,12 +66,16 @@ def data_revision():
     return _data_revision
 
 
+@event.listens_for(MaintenanceSession, "after_flush")
 @event.listens_for(SessionLocal, "after_flush")
 def _mark_write(session, flush_context):
     # Imports can flush several times before the final commit.
-    session.info["data_changed"] = True
+    if any(type(row).__module__ == "database.models"
+           for row in session.new.union(session.dirty).union(session.deleted)):
+        session.info["data_changed"] = True
 
 
+@event.listens_for(MaintenanceSession, "after_commit")
 @event.listens_for(SessionLocal, "after_commit")
 def _publish_write(session):
     global _data_revision
@@ -74,6 +83,7 @@ def _publish_write(session):
         _data_revision = uuid4().hex
 
 
+@event.listens_for(MaintenanceSession, "after_rollback")
 @event.listens_for(SessionLocal, "after_rollback")
 def _discard_write(session):
     if not session.in_nested_transaction():

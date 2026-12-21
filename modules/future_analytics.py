@@ -1,5 +1,6 @@
 """Advanced Business Analytics page."""
 
+from database import access
 from datetime import date
 
 import pandas as pd
@@ -11,16 +12,16 @@ from database.connection import SessionLocal, data_revision
 from modules import analytics as reports
 from modules import forecasting as fc
 from modules.analytics import load_monthly_data  # Existing reporting API
-from modules.app_settings import BUSINESS_ID, format_money, get_preferences
+from modules.app_settings import format_money, get_preferences
 
 
-@st.cache_data(ttl=60, max_entries=16, show_spinner=False)
+@access.tenant_cache(ttl=60, max_entries=16, show_spinner=False)
 def _report(business_id, revision):
     with SessionLocal() as db:
         return reports.load_report(db, business_id)
 
 
-@st.cache_data(ttl=60, max_entries=16, show_spinner=False)
+@access.tenant_cache(ttl=60, max_entries=16, show_spinner=False)
 def _products(business_id, revision, inventory):
     with SessionLocal() as db:
         return reports.catalog(db, business_id), (
@@ -28,8 +29,8 @@ def _products(business_id, revision, inventory):
         )
 
 
-@st.cache_data(max_entries=16, show_spinner=False)
-def _forecast(history, steps):
+@access.tenant_cache(max_entries=16, show_spinner=False)
+def _forecast(business_id, history, steps):
     models, paths = fc.project(history, steps)
     return models, paths, fc.backtest(history, steps)
 
@@ -177,7 +178,7 @@ def demand_view(history, lines, products, horizon):
 
 
 def forecast_view(history, horizon, preferences):
-    models, base, trials = _forecast(history, horizon + 1)
+    models, base, trials = _forecast(access.require(), history, horizon + 1)
     st.subheader("Forecast assumptions")
     left, right = st.columns(2)
     growth = left.slider("Monthly revenue growth adjustment (%)", -20, 30, 0)
@@ -250,12 +251,13 @@ def forecast_view(history, horizon, preferences):
 
 
 def show_future_analytics(preferences=None):
+    access.require("read")
     if preferences is None:
         with SessionLocal() as db:
-            preferences = get_preferences(db, BUSINESS_ID)
+            preferences = get_preferences(db, access.require())
     st.title("Advanced Business Analytics")
     revision = data_revision()
-    history, lines, costs = _report(BUSINESS_ID, revision)
+    history, lines, costs = _report(access.require(), revision)
     if history.empty:
         st.warning("There is no historical data available.")
         return
@@ -284,7 +286,7 @@ def show_future_analytics(preferences=None):
         if section == "Forecast":
             forecast_view(training, horizon, preferences)
         else:
-            products, _ = _products(BUSINESS_ID, revision, False)
+            products, _ = _products(access.require(), revision, False)
             demand_view(training, lines, products, horizon)
         return
 
@@ -304,5 +306,5 @@ def show_future_analytics(preferences=None):
     elif section == "Expenses":
         expense_view(selected, costs[costs["Month"].between(start, end)])
     else:
-        products, changes = _products(BUSINESS_ID, revision, True)
+        products, changes = _products(access.require(), revision, True)
         product_view(lines, products, changes, start, end)

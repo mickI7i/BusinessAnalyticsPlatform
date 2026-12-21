@@ -7,7 +7,7 @@ from hashlib import sha256
 from itertools import groupby
 import json
 
-from database.connection import SessionLocal
+from database.connection import MaintenanceSession
 from database.models import (
     BusinessSettings, InventoryCostLayer, Product, Purchase, PurchaseItem,
     Sale, SaleItem, StockMovement,
@@ -163,13 +163,13 @@ def reconstruct(db):
 
 
 def preview(engine):
-    with SessionLocal(bind=engine.execution_options(isolation_level="SERIALIZABLE")) as db:
+    with MaintenanceSession(bind=engine.execution_options(isolation_level="SERIALIZABLE")) as db:
         return reconstruct(db)
 
 
 def apply_reviewed(engine, approved_review_id):
     """Only call after approval of the exact preview. No command-line write mode."""
-    with SessionLocal(bind=engine.execution_options(isolation_level="SERIALIZABLE")) as db:
+    with MaintenanceSession(bind=engine.execution_options(isolation_level="SERIALIZABLE")) as db:
         with db.begin():
             plan = reconstruct(db)
             require(plan.review_id == approved_review_id, "History changed since review")

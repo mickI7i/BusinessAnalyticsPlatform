@@ -1,5 +1,5 @@
 
-from database.connection import engine, SessionLocal
+from database.connection import engine, MaintenanceSession
 from database.models import Base, Business
 
 
@@ -13,7 +13,7 @@ def initialize_database():
     print("Database tables created successfully.")
 
     # Create a default business if one does not exist
-    with SessionLocal() as db:
+    with MaintenanceSession() as db:
 
         business = db.query(Business).filter_by(id=1).first()
 

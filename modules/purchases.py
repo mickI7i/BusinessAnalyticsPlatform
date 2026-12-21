@@ -1,11 +1,11 @@
 
+from database import access
 import streamlit as st
 
 from datetime import datetime
 from decimal import Decimal
 
 from database.connection import SessionLocal
-from modules.app_settings import BUSINESS_ID
 from modules.history import render_history
 from database.models import (
     Product,
@@ -20,6 +20,7 @@ from modules.inventory_costing import (
 
 
 def show_purchases(preferences=None):
+    access.require("operate")
 
     st.title("Purchases & Suppliers")
     st.caption("Record supplier purchases and automatically update inventory.")
@@ -27,7 +28,7 @@ def show_purchases(preferences=None):
     with SessionLocal() as db:
 
         products = db.query(Product).filter_by(
-            business_id=BUSINESS_ID,
+            business_id=access.require(),
             is_active=True
         ).order_by(Product.name).all()
 
@@ -92,7 +93,7 @@ def show_purchases(preferences=None):
                         )
 
                         purchase = Purchase(
-                            business_id=BUSINESS_ID,
+                            business_id=access.require(),
                             supplier_name=supplier.strip(),
                             purchase_date=datetime.now(),
                             total_cost=total_cost,
@@ -113,7 +114,7 @@ def show_purchases(preferences=None):
                         )
 
                         post_stock(
-                            db, BUSINESS_ID, product, "Purchase", quantity,
+                            db, access.require(), product, "Purchase", quantity,
                             unit_cost=unit_cost_decimal, source_id=purchase.id,
                             notes=supplier.strip(),
                         )
@@ -131,4 +132,4 @@ def show_purchases(preferences=None):
                         st.error(f"Purchase was not saved: {error}")
 
         st.divider()
-        render_history(db, BUSINESS_ID, "Purchases", preferences, embedded=True)
+        render_history(db, access.require(), "Purchases", preferences, embedded=True)

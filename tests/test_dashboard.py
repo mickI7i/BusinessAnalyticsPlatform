@@ -8,13 +8,20 @@ from sqlalchemy.orm import Query
 from sqlalchemy.orm.unitofwork import UOWTransaction
 
 with patch.dict(os.environ, DB_SERVER="offline-test"):
-    from database.connection import SessionLocal, data_revision
+    from database.connection import MaintenanceSession as SessionLocal, data_revision
     from database.models import Expense, Product, Purchase, Sale, SaleItem, StockMovement
     from modules import dashboard
 
 
 class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        from tests.legacy_context import owner
+        self.enterContext(owner())
+        self.enterContext(patch.object(dashboard, "SessionLocal", SessionLocal))
+
     def test_inclusive_sql_server_dates(self):
+        from tests.legacy_context import owner
+        self.enterContext(owner(7))
         start = date(2024, 2, 1)
         end = date(2024, 2, 29)
         with SessionLocal(bind=None) as db:

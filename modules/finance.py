@@ -1,29 +1,31 @@
 
+from database import access
 import streamlit as st
 import pandas as pd
 from datetime import date
 from decimal import Decimal
 
+from sqlalchemy.orm import selectinload
 from database.connection import SessionLocal
 from database.models import Sale, Expense, SaleItem
 
 
-BUSINESS_ID = 1
 
 
 def show_financial_reports():
+    access.require("read")
 
     st.title("Financial Reports")
     st.caption("Monitor revenue, VAT, expenses and profitability.")
 
     with SessionLocal() as db:
 
-        sales = db.query(Sale).filter_by(
-            business_id=BUSINESS_ID
+        sales = db.query(Sale).options(selectinload(Sale.items)).filter_by(
+            business_id=access.require()
         ).all()
 
         expenses = db.query(Expense).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).order_by(Expense.expense_date.desc()).all()
 
         net_sales = sum(
@@ -114,60 +116,61 @@ def show_financial_reports():
 
         st.divider()
 
-        st.subheader("Record a Business Expense")
+        if access.allowed("operate"):
+            st.subheader("Record a Business Expense")
 
-        with st.form("new_expense_form"):
+            with st.form("new_expense_form"):
 
-            description = st.text_input("Expense Description")
+                description = st.text_input("Expense Description")
 
-            col1, col2 = st.columns(2)
+                col1, col2 = st.columns(2)
 
-            amount = col1.number_input(
-                "Amount (€)",
-                min_value=0.01,
-                value=10.0,
-                step=1.0
-            )
+                amount = col1.number_input(
+                    "Amount (€)",
+                    min_value=0.01,
+                    value=10.0,
+                    step=1.0
+                )
 
-            category = col2.selectbox(
-                "Expense Category",
-                [
-                    "Rent",
-                    "Utilities",
-                    "Salaries",
-                    "Marketing",
-                    "Transport",
-                    "Equipment",
-                    "Other"
-                ]
-            )
+                category = col2.selectbox(
+                    "Expense Category",
+                    [
+                        "Rent",
+                        "Utilities",
+                        "Salaries",
+                        "Marketing",
+                        "Transport",
+                        "Equipment",
+                        "Other"
+                    ]
+                )
 
-            expense_date = st.date_input(
-                "Expense Date",
-                value=date.today()
-            )
+                expense_date = st.date_input(
+                    "Expense Date",
+                    value=date.today()
+                )
 
-            submitted = st.form_submit_button("Save Expense")
+                submitted = st.form_submit_button("Save Expense")
 
-            if submitted:
+                if submitted:
 
-                if not description.strip():
-                    st.error("Please enter an expense description.")
+                    if not description.strip():
+                        st.error("Please enter an expense description.")
 
-                else:
-                    expense = Expense(
-                        business_id=BUSINESS_ID,
-                        description=description.strip(),
-                        category=category,
-                        amount=Decimal(str(amount)),
-                        expense_date=expense_date
-                    )
+                    else:
+                        expense = Expense(
+                            business_id=access.require(),
+                            description=description.strip(),
+                            category=category,
+                            amount=Decimal(str(amount)),
+                            expense_date=expense_date
+                        )
 
-                    db.add(expense)
-                    db.commit()
+                        db.add(expense)
+                        db.commit()
 
-                    st.success("Expense saved to SQL Server!")
-                    st.rerun()
+                        st.success("Expense saved to SQL Server!")
+                        st.rerun()
 
         st.divider()
 

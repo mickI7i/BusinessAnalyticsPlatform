@@ -1,4 +1,5 @@
 
+from database import access
 import streamlit as st
 import pandas as pd
 from decimal import Decimal
@@ -7,10 +8,10 @@ from database.connection import SessionLocal
 from database.models import Product
 
 
-BUSINESS_ID = 1
 
 
 def show_products():
+    access.require("operate")
 
     st.title("Product Management")
     st.caption("Manage products, categories and pricing.")
@@ -61,7 +62,7 @@ def show_products():
 
                 else:
                     existing = db.query(Product).filter_by(
-                        business_id=BUSINESS_ID,
+                        business_id=access.require(),
                         sku=sku.strip()
                     ).first()
 
@@ -70,7 +71,7 @@ def show_products():
 
                     else:
                         product = Product(
-                            business_id=BUSINESS_ID,
+                            business_id=access.require(),
                             name=name.strip(),
                             sku=sku.strip(),
                             category=category,
@@ -88,7 +89,7 @@ def show_products():
         st.divider()
 
         products = db.query(Product).filter_by(
-            business_id=BUSINESS_ID,
+            business_id=access.require(),
             is_active=True
         ).order_by(Product.id).all()
 

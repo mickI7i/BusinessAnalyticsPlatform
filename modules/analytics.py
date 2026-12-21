@@ -1,5 +1,6 @@
 """Read-only reporting. Keep ledger amounts as Decimal through aggregation."""
 
+from database import access
 from collections import defaultdict
 from decimal import Decimal
 
@@ -7,7 +8,6 @@ import pandas as pd
 from sqlalchemy.orm import selectinload
 
 from database.models import Expense, Product, Purchase, PurchaseItem, Sale, StockMovement
-from modules.app_settings import BUSINESS_ID
 
 AMOUNTS = ["Revenue", "COGS", "Expenses", "Gross Profit", "Operating Result"]
 TOTALS = AMOUNTS + ["Transactions", "Units"]
@@ -23,6 +23,7 @@ def _empty_month():
 
 
 def load_report(db, business_id):
+    business_id = access.require("read", business_id)
     monthly = defaultdict(_empty_month)
     lines, costs = [], []
     sales = db.query(Sale).filter_by(business_id=business_id).options(selectinload(Sale.items))
@@ -54,11 +55,12 @@ def load_report(db, business_id):
             pd.DataFrame(costs, columns=["Month", "Category", "Expenses"]))
 
 
-def load_monthly_data(db, business_id=BUSINESS_ID):
+def load_monthly_data(db, business_id=None):
     return load_report(db, business_id)[0]
 
 
 def catalog(db, business_id):
+    business_id = access.require("read", business_id)
     products = db.query(Product).filter_by(business_id=business_id)
     return pd.DataFrame([
         (p.id, p.sku, p.name, p.category or "Other", p.stock_quantity, p.is_active)
@@ -67,6 +69,7 @@ def catalog(db, business_id):
 
 
 def stock_changes(db, business_id):
+    business_id = access.require("read", business_id)
     # Demo movement timestamps reflect insertion. Use invoice dates for purchases/sales.
     receipts = db.query(Purchase.purchase_date, PurchaseItem.product_id, PurchaseItem.quantity
                         ).join(PurchaseItem).filter(Purchase.business_id == business_id)

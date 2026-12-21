@@ -2,6 +2,7 @@
 """Modern business dashboard with saved chart preferences."""
 from __future__ import annotations
 
+from database import access
 from decimal import Decimal
 from datetime import date, datetime, timedelta
 from html import escape
@@ -16,7 +17,7 @@ from sqlalchemy.orm import selectinload
 from database.connection import SessionLocal, data_revision
 from database.models import Sale, SaleItem, Expense, Product
 from modules.inventory_costing import money
-from modules.app_settings import BUSINESS_ID, get_preferences, save_preferences
+from modules.app_settings import get_preferences, save_preferences
 
 CHART_OPTIONS = [
     "Revenue trend",
@@ -379,6 +380,7 @@ def _render_carousel(charts):
 
 
 def _period_queries(db, business_id, start_date, end_date):
+    business_id = access.require("read", business_id)
     # Single-column sale IDs support batched IN queries on SQL Server.
     sales = db.query(Sale).options(
         selectinload(Sale.items)
@@ -398,7 +400,7 @@ def _period_queries(db, business_id, start_date, end_date):
     return sales, expenses
 
 
-@st.cache_data(ttl=60, max_entries=32, show_spinner=False)
+@access.tenant_cache(ttl=60, max_entries=32, show_spinner=False)
 def _load_dashboard(business_id, start_date, end_date, revision):
     with SessionLocal() as db:
         sales_query, expenses_query = _period_queries(db, business_id, start_date, end_date)
@@ -507,9 +509,10 @@ def _load_dashboard(business_id, start_date, end_date, revision):
 
 
 def show_dashboard(preferences=None):
+    access.require("read")
     if preferences is None:
         with SessionLocal() as db:
-            preferences = get_preferences(db, BUSINESS_ID)
+            preferences = get_preferences(db, access.require())
 
     st.title("Business Overview")
     st.caption(
@@ -578,7 +581,7 @@ def show_dashboard(preferences=None):
             st.error("The start date cannot be after the end date.")
             return
 
-    data = _load_dashboard(BUSINESS_ID, start_date, end_date, data_revision())
+    data = _load_dashboard(access.require(), start_date, end_date, data_revision())
 
     st.divider()
 
@@ -676,7 +679,7 @@ def show_dashboard(preferences=None):
 
         apply, save = st.columns(2)
         apply.form_submit_button("Apply appearance")
-        save_appearance = save.form_submit_button("Save dashboard appearance", type="primary")
+        save_appearance = save.form_submit_button("Save dashboard appearance", type="primary", disabled=not access.allowed("admin"))
 
     if save_appearance:
         updated = dict(preferences)
@@ -688,7 +691,7 @@ def show_dashboard(preferences=None):
         })
 
         with SessionLocal.begin() as db:
-            save_preferences(db, updated, BUSINESS_ID)
+            save_preferences(db, updated, access.require())
         st.success("Dashboard preferences saved.")
 
     chosen = _make_charts(data["frames"], selected_charts, chart_count)

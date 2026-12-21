@@ -10,7 +10,7 @@ from sqlalchemy import event
 from streamlit.testing.v1 import AppTest
 
 from tests.test_financial_audit import fixture
-from database.connection import SessionLocal
+from database.connection import MaintenanceSession as SessionLocal
 from database.models import (
     Business, InventoryCostLayer, Product, Purchase, PurchaseItem,
     Sale, SaleItem, StockMovement,

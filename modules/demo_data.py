@@ -1,3 +1,4 @@
+from database import access
 import random
 
 from datetime import date, datetime, timedelta
@@ -16,7 +17,6 @@ from database.models import (
 from modules.inventory_costing import consume_stock, receive_stock, line_vat_amount, money
 
 
-BUSINESS_ID = 1
 
 
 def month_start(year, month):
@@ -40,7 +40,8 @@ def previous_months(count=12):
     return months
 
 
-def load_demo_dataset(db, business_id=BUSINESS_ID):
+def load_demo_dataset(db, business_id=None):
+    business_id = access.require("admin", business_id)
 
     existing_products = db.query(Product).filter_by(
         business_id=business_id
@@ -352,8 +353,10 @@ def load_demo_dataset(db, business_id=BUSINESS_ID):
         business_id=business_id
     ).first()
 
-    if settings_row is not None:
-        settings_row.demo_data_loaded = True
+    if settings_row is None:
+        settings_row = BusinessSettings(business_id=business_id)
+        db.add(settings_row)
+    settings_row.demo_data_loaded = True
 
     db.commit()
 

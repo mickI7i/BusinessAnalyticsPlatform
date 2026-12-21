@@ -11,6 +11,7 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from tests.test_financial_audit import fixture, SessionLocal
+from tests.legacy_context import owner
 from database.models import Business, Product, Sale, SaleItem, Expense, StockMovement
 from modules import analytics as a, forecasting as f, future_analytics as page
 
@@ -26,6 +27,9 @@ def history(n):
 
 
 class ForecastTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(owner())
+
     def test_horizons_and_scenario_identities(self):
         for horizon in f.HORIZONS:
             models, result = f.project(history(12), horizon)
@@ -163,6 +167,7 @@ class ReportingTests(unittest.TestCase):
             db.commit()
 
     def test_scoped_ledger_and_rankings(self):
+        self.enterContext(owner(2))
         with self.session() as db:
             monthly, lines, costs = a.load_report(db, 2)
             products = a.catalog(db, 2)
@@ -221,6 +226,7 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(row["Potential shortage"], 12)
 
     def test_expense_only_business(self):
+        self.enterContext(owner(3))
         with self.session() as db:
             db.add(Business(id=3, name="No sales"))
             db.add(Expense(business_id=3, amount=17, category="Rent", description="Lease"))

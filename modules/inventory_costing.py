@@ -1,4 +1,5 @@
 
+from database import access
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 
@@ -42,6 +43,7 @@ def precise_quantity(value):
 
 
 def get_inventory_settings(db, business_id, *, create=True):
+    access.require("operate" if create else "read", business_id)
     settings = db.query(InventorySettings).filter_by(
         business_id=business_id
     ).first()
@@ -58,7 +60,8 @@ def get_inventory_settings(db, business_id, *, create=True):
     return settings
 
 
-def get_cost_layers(db, product_id, business_id=1):
+def get_cost_layers(db, product_id, business_id=None):
+    business_id = access.require("read", business_id)
     return db.query(InventoryCostLayer).filter(
         InventoryCostLayer.business_id == business_id,
         InventoryCostLayer.product_id == product_id,
@@ -77,6 +80,7 @@ def ensure_opening_layer(db, product):
     Its unit cost comes from Product.cost_price. It is not
     reconstructed historical purchase data.
     """
+    access.require("operate", product.business_id)
 
     layers = get_cost_layers(db, product.id, product.business_id)
 
@@ -112,6 +116,7 @@ def ensure_opening_layer(db, product):
 
 
 def set_costing_method(db, business_id, method):
+    business_id = access.require("operate", business_id)
     if method not in ("FIFO", "LIFO", "Weighted Average"):
         raise ValueError("Invalid inventory costing method.")
 
@@ -138,6 +143,7 @@ def receive_stock(
     *,
     received_at=None
 ):
+    access.require("operate", product.business_id)
     quantity = int(quantity)
     unit_cost = precise_cost(unit_cost)
 
@@ -219,6 +225,7 @@ def consume_stock(db, product, quantity, method=None):
 
     The original layer costs are preserved.
     """
+    access.require("operate", product.business_id)
 
     quantity = int(quantity)
 
@@ -323,6 +330,7 @@ def inventory_valuation(db, product):
 
 def inventory_previews(db, business_id, products):
     """Estimate missing opening layers without mutating inventory on a page view."""
+    business_id = access.require("read", business_id)
     totals = {}
     layer = InventoryCostLayer
     rows = db.query(
@@ -356,6 +364,7 @@ def post_stock(db, business_id, product, kind, quantity, *, unit_cost=None,
     """Post one real stock change. The caller owns the transaction and rollback."""
     if product.business_id != business_id or product.id is None:
         raise ValueError("Invalid product for this business.")
+    business_id = access.require("operate", business_id)
     if quantity != int(quantity) or quantity < 0:
         raise ValueError("Expected a non-negative whole quantity.")
     # Serialize changes on SQL Server. Reject stale forms instead of overwriting stock.

@@ -1,3 +1,4 @@
+from database import access
 import streamlit as st
 
 from database.connection import SessionLocal
@@ -8,7 +9,6 @@ from database.models import (
 )
 
 from modules.app_settings import (
-    BUSINESS_ID,
     CURRENCIES,
     get_preferences,
     save_preferences
@@ -18,24 +18,25 @@ from modules.demo_data import load_demo_dataset
 
 
 def show_settings(preferences=None):
+    access.require("admin")
 
     with SessionLocal() as db:
 
         business = db.query(Business).filter_by(
-            id=BUSINESS_ID
+            id=access.require()
         ).first()
 
         if business is None:
 
             st.error(
-                "The default business could not be found. "
+                "Business unavailable. "
                 "Initialize the database first."
             )
 
             return
 
         if preferences is None:
-            preferences = get_preferences(db, BUSINESS_ID)
+            preferences = get_preferences(db, access.require())
 
         language = preferences["language"]
 
@@ -239,19 +240,19 @@ def show_settings(preferences=None):
                         save_preferences(
                             db,
                             new_preferences,
-                            BUSINESS_ID
+                            access.require()
                         )
 
                         inventory_settings = db.query(
                             InventorySettings
                         ).filter_by(
-                            business_id=BUSINESS_ID
+                            business_id=access.require()
                         ).first()
 
                         if inventory_settings is None:
 
                             inventory_settings = InventorySettings(
-                                business_id=BUSINESS_ID,
+                                business_id=access.require(),
                                 costing_method=costing_method
                             )
 
@@ -306,7 +307,7 @@ def show_settings(preferences=None):
         )
 
         demo_row = db.query(BusinessSettings).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).first()
 
         if demo_row and demo_row.demo_data_loaded:
@@ -333,7 +334,7 @@ def show_settings(preferences=None):
 
                     result = load_demo_dataset(
                         db,
-                        BUSINESS_ID
+                        access.require()
                     )
 
                     st.success(

@@ -1,9 +1,11 @@
 import streamlit as st
 
-from database.connection import engine, SessionLocal
-from database.models import Base
+from sqlalchemy.exc import SQLAlchemyError
+from database.connection import SessionLocal
+from database import access
+from modules import accounts
 
-from modules.app_settings import BUSINESS_ID, get_preferences
+from modules.app_settings import get_preferences
 from modules.history import show_history
 
 
@@ -24,28 +26,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
-
-
-@st.cache_resource
-def initialize_tables():
-    # Streamlit reruns this script for each interaction. Check once at startup.
-    Base.metadata.create_all(bind=engine)
-    return True
-
-
-initialize_tables()
-
-
-with SessionLocal() as db:
-
-    preferences = get_preferences(db, BUSINESS_ID)
-
-    db.commit()
-
-
-language = preferences.get("language", "English")
-
-albanian = language == "Albanian"
 
 
 st.markdown(
@@ -147,118 +127,149 @@ st.markdown(
 )
 
 
-st.sidebar.title(
-    "Platforma e Biznesit"
-    if albanian
-    else "Business Platform"
-)
-
-st.sidebar.caption(
-    "Menaxhim dhe Analitikë"
-    if albanian
-    else "Management and Analytics"
-)
-
-
-pages = [
-    "Dashboard",
-    "Sales",
-    "Products",
-    "Purchases",
-    "Inventory",
-    "History",
-    "Financial Reports",
-    "Advanced Analytics",
-    "Data Import",
-    "Settings"
-]
-
-
-page_icons = {
-    "History": "\U0001f553",
-    "Dashboard": "📊",
-    "Sales": "🧾",
-    "Products": "📦",
-    "Purchases": "🛒",
-    "Inventory": "🏷️",
-    "Financial Reports": "💶",
-    "Advanced Analytics": "🔮",
-    "Data Import": "📥",
-    "Settings": "⚙️"
-}
-
-
-albanian_pages = {
-    "History": "Historiku",
-    "Dashboard": "Pasqyra",
-    "Sales": "Shitjet",
-    "Products": "Produktet",
-    "Purchases": "Blerjet",
-    "Inventory": "Inventari",
-    "Financial Reports": "Raportet Financiare",
-    "Advanced Analytics": "Analitika e Avancuar",
-    "Data Import": "Importimi i të Dhënave",
-    "Settings": "Cilësimet"
-}
-
-
-selected_page = st.sidebar.radio(
-    "Navigimi" if albanian else "Navigation",
-    pages,
-    format_func=lambda page: (
-        f"{page_icons[page]}  "
-        f"{albanian_pages[page] if albanian else page}"
+def workspace(actor):
+    with SessionLocal() as db:
+        preferences = get_preferences(db, actor.business_id)
+    albanian = preferences.get("language") == "Albanian"
+    st.sidebar.title(
+        "Platforma e Biznesit"
+        if albanian
+        else "Business Platform"
     )
-)
+
+    accounts.sidebar(actor)
+
+    st.sidebar.caption(
+        "Menaxhim dhe Analitikë"
+        if albanian
+        else "Management and Analytics"
+    )
 
 
-st.sidebar.divider()
+    pages = [
+        "Dashboard",
+        "Sales",
+        "Products",
+        "Purchases",
+        "Inventory",
+        "History",
+        "Financial Reports",
+        "Advanced Analytics",
+        "Data Import",
+        "Settings"
+    ]
 
-st.sidebar.caption(
-    f"Business: {preferences.get('industry', 'Retail')}"
-)
 
-st.sidebar.caption(
-    f"Currency: {preferences.get('currency', 'EUR')}"
-)
+    page_icons = {
+        "History": "\U0001f553",
+        "Dashboard": "📊",
+        "Sales": "🧾",
+        "Products": "📦",
+        "Purchases": "🛒",
+        "Inventory": "🏷️",
+        "Financial Reports": "💶",
+        "Advanced Analytics": "🔮",
+        "Data Import": "📥",
+        "Settings": "⚙️"
+    }
 
 
-if selected_page == "Dashboard":
+    albanian_pages = {
+        "History": "Historiku",
+        "Dashboard": "Pasqyra",
+        "Sales": "Shitjet",
+        "Products": "Produktet",
+        "Purchases": "Blerjet",
+        "Inventory": "Inventari",
+        "Financial Reports": "Raportet Financiare",
+        "Advanced Analytics": "Analitika e Avancuar",
+        "Data Import": "Importimi i të Dhënave",
+        "Settings": "Cilësimet"
+    }
 
-    show_dashboard(preferences)
 
-elif selected_page == "Sales":
+    if not access.allowed("admin"):
+        pages.remove("Settings")
+    if not access.allowed("operate"):
+        pages = ["Dashboard", "History", "Financial Reports", "Advanced Analytics"]
 
-    show_sales(preferences)
+    selected_page = st.sidebar.radio(
+        "Navigimi" if albanian else "Navigation",
+        pages,
+        format_func=lambda page: (
+            f"{page_icons[page]}  "
+            f"{albanian_pages[page] if albanian else page}"
+        )
+    )
 
-elif selected_page == "Products":
 
-    show_products()
+    st.sidebar.divider()
 
-elif selected_page == "Purchases":
+    st.sidebar.caption(
+        f"Business: {preferences.get('industry', 'Retail')}"
+    )
 
-    show_purchases(preferences)
+    st.sidebar.caption(
+        f"Currency: {preferences.get('currency', 'EUR')}"
+    )
 
-elif selected_page == "Inventory":
 
-    show_inventory()
+    if selected_page == "Dashboard":
 
-elif selected_page == "History":
+        show_dashboard(preferences)
 
-    show_history(preferences, BUSINESS_ID)
+    elif selected_page == "Sales":
 
-elif selected_page == "Financial Reports":
+        show_sales(preferences)
 
-    show_financial_reports()
+    elif selected_page == "Products":
 
-elif selected_page == "Advanced Analytics":
+        show_products()
 
-    show_future_analytics(preferences)
+    elif selected_page == "Purchases":
 
-elif selected_page == "Data Import":
+        show_purchases(preferences)
 
-    show_data_import()
+    elif selected_page == "Inventory":
 
-elif selected_page == "Settings":
+        show_inventory()
 
-    show_settings(preferences)
+    elif selected_page == "History":
+
+        show_history(preferences, actor.business_id)
+
+    elif selected_page == "Financial Reports":
+
+        show_financial_reports()
+
+    elif selected_page == "Advanced Analytics":
+
+        show_future_analytics(preferences)
+
+    elif selected_page == "Data Import":
+
+        show_data_import()
+
+    elif selected_page == "Settings":
+
+        show_settings(preferences)
+        accounts.manage()
+
+
+def main():
+    token = st.session_state.get("_login_token")
+    if not token:
+        accounts.entry()
+        return
+    try:
+        with access.authenticated(token) as actor:
+            workspace(actor)
+    except access.Denied:
+        accounts.reset(notice="Your session ended or access changed. Please sign in again.")
+
+
+try:
+    main()
+except SQLAlchemyError:
+    st.session_state.clear()
+    st.error("Service unavailable. Ask the operator to check database connectivity and migrations.")

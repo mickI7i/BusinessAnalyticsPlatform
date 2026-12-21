@@ -1,11 +1,11 @@
 
+from database import access
 import streamlit as st
 import pandas as pd
 
 from decimal import Decimal
 
 from database.connection import SessionLocal
-from modules.app_settings import BUSINESS_ID
 from modules.history import render_history
 from database.models import Product
 
@@ -19,6 +19,7 @@ from modules.inventory_costing import (
 
 
 def show_inventory():
+    access.require("operate")
 
     st.title("Inventory Management")
     st.caption("Manage stock, valuation methods and stock movements.")
@@ -26,7 +27,7 @@ def show_inventory():
     with SessionLocal() as db:
 
         products = db.query(Product).filter_by(
-            business_id=BUSINESS_ID,
+            business_id=access.require(),
             is_active=True
         ).order_by(Product.name).all()
 
@@ -34,7 +35,7 @@ def show_inventory():
             st.info("Add products before managing inventory.")
             return
 
-        settings = get_inventory_settings(db, BUSINESS_ID, create=False)
+        settings = get_inventory_settings(db, access.require(), create=False)
 
         st.subheader("Inventory Costing Method")
 
@@ -50,7 +51,7 @@ def show_inventory():
             try:
                 set_costing_method(
                     db,
-                    BUSINESS_ID,
+                    access.require(),
                     selected_method
                 )
                 db.commit()
@@ -69,7 +70,7 @@ def show_inventory():
 
         st.divider()
 
-        previews = inventory_previews(db, BUSINESS_ID, products)
+        previews = inventory_previews(db, access.require(), products)
         inventory_rows = []
 
         for product in products:
@@ -214,7 +215,7 @@ def show_inventory():
                 try:
                     before = product.stock_quantity
                     post_stock(
-                        db, BUSINESS_ID, product, movement_type, quantity,
+                        db, access.require(), product, movement_type, quantity,
                         unit_cost=Decimal(str(unit_cost)), notes=notes.strip(),
                         method=settings.costing_method,
                     )
@@ -240,4 +241,4 @@ def show_inventory():
         )
 
         st.divider()
-        render_history(db, BUSINESS_ID, "Movements", None, embedded=True)
+        render_history(db, access.require(), "Movements", None, embedded=True)

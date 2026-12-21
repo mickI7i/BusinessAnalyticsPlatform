@@ -1,8 +1,9 @@
 """Read-only transaction history shared by navigation and operational screens."""
+from database import access
 import csv
 import io
 from datetime import date, datetime, time, timedelta
-from functools import partial
+from modules.downloads import download
 
 import streamlit as st
 from sqlalchemy import case, func, or_
@@ -10,7 +11,7 @@ from sqlalchemy.orm import contains_eager, selectinload
 
 from database.connection import SessionLocal
 from database.models import Product, Purchase, PurchaseItem, Sale, SaleItem, StockMovement
-from modules.app_settings import BUSINESS_ID, format_money
+from modules.app_settings import format_money
 from modules.inventory_costing import AUDIT_PREFIX
 
 KINDS = {
@@ -24,6 +25,7 @@ PAGE_SIZE = 25
 def records(db, business_id, kind, *, search="", start=None, end=None,
             supplier=None, movement_type=None, product_id=None):
     """Match whole transactions. Always scope product lookups, including eager loads."""
+    business_id = access.require("read", business_id)
     model, stamp, item = KINDS[kind]
     query = db.query(model).populate_existing().filter(model.business_id == business_id)
     owned = Product.business_id == business_id
@@ -119,6 +121,7 @@ def _csv_value(value):
 
 def export_csv(business_id, kind, **filters):
     """Deferred download uses its own session. Bound the number of ORM objects."""
+    business_id = access.require("read", business_id)
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     with SessionLocal() as db:
@@ -220,10 +223,9 @@ def render_history(db, business_id, kind, preferences, *, embedded=False):
         page = st.number_input(f"Page of {pages}", 1, pages, 1, key=key + "_page")
     batch = query.offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all()
     st.dataframe([summary_row(record) for record in batch], hide_index=True, width="stretch")
-    st.download_button("Export all matching records (CSV)",
-                       data=partial(export_csv, business_id, kind, **filters),
-                       file_name=f"{kind.lower()}_history.csv", mime="text/csv",
-                       key=key + "_csv", on_click="ignore")
+    if st.button("Prepare matching records (CSV)", key=key + "_csv"):
+        download("Download CSV", export_csv(business_id, kind, **filters),
+                 f"{kind.lower()}_history.csv")
     if kind == "Movements":
         st.caption("Before is derived from the recorded balance and change. Stock v1 marks "
                    "new application postings. Unmarked rows retain their original notes.")
@@ -247,8 +249,8 @@ def render_history(db, business_id, kind, preferences, *, embedded=False):
                 st.info("No product lines available.")
 
 
-@st.fragment
-def show_history(preferences=None, business_id=BUSINESS_ID):
+def show_history(preferences=None, business_id=None):
+    business_id = access.require("read", business_id)
     st.title("Business History")
     st.caption("Review recorded transactions and stock changes. Leave dates blank for all time.")
     kind = st.radio("Transaction type", list(KINDS), horizontal=True, key="history_kind")

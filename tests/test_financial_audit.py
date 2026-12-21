@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 from streamlit.testing.v1 import AppTest
 
 with patch.dict(os.environ, DB_SERVER="offline-test"):
-    from database.connection import SessionLocal, data_revision
+    from database.connection import MaintenanceSession as SessionLocal, data_revision
     from database.models import (
         Base, Business, BusinessSettings, InventoryCostLayer, InventorySettings,
         Product, Purchase, Sale, StockMovement,
@@ -30,7 +30,9 @@ def fixture():
                            connect_args={"check_same_thread": False})
     try:
         Base.metadata.create_all(engine)
-        yield engine
+        from tests.legacy_context import owner
+        with owner():
+            yield engine
     finally:
         engine.dispose()
 

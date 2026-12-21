@@ -4,7 +4,7 @@
 A configurable business management and analytics platform developed
 using Python, Streamlit and Microsoft SQL Server.
 
-**Existing databases require an approved [financial precision migration](FINANCIAL_PRECISION.md) before running this version.** Startup creates missing tables only. It does not upgrade existing tables.
+**Existing databases require an approved [financial precision migration](FINANCIAL_PRECISION.md) before running this version.** Startup never creates tables. Review the [identity migration and owner assignment](ACCESS_CONTROL.md) before deployment.
 
 ## Project Overview
 
@@ -22,8 +22,8 @@ wholesale, telecommunications and digital subscription services.
 - Inventory and stock movement tracking
 - Financial reports
 - Future sales and profit forecasting
-- CSV and Excel data import (planned)
-- Multi-business data separation (planned)
+- CSV and Excel data import and export
+- Business registration, membership roles and isolated reporting
 
 ## Technology Stack
 
@@ -84,7 +84,8 @@ pip install -r requirements.txt
 python -m database.init_db
 ```
 
-8. Start the application:
+8. Follow the approved [identity setup procedure](ACCESS_CONTROL.md) for accounts and memberships.
+9. Start the application.
 
 ```bash
 streamlit run app.py
