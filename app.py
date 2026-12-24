@@ -1,9 +1,14 @@
+import os
 import streamlit as st
 
 from sqlalchemy.exc import SQLAlchemyError
-from database.connection import SessionLocal
-from database import access
+from database.connection import SessionLocal, engine
+from database import access, models
 from modules import accounts, ui
+
+# Automatically create all tables when running in SQLite mode (no DB_SERVER)
+if not os.getenv("DB_SERVER"):
+    models.Base.metadata.create_all(bind=engine)
 
 from modules.app_settings import get_preferences
 from modules.history import show_history
