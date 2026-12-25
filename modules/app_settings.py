@@ -1,9 +1,10 @@
+from database import access
 import json
 
+from modules.inventory_costing import money
 from database.models import BusinessSettings
 
 
-BUSINESS_ID = 1
 
 DEFAULT_SETTINGS = {
     "language": "English",
@@ -74,21 +75,15 @@ TRANSLATIONS = {
 }
 
 
-def get_preferences(db, business_id=BUSINESS_ID):
+def get_preferences(db, business_id=None):
+    business_id = access.require("read", business_id)
 
     row = db.query(BusinessSettings).filter_by(
         business_id=business_id
     ).first()
 
     if row is None:
-        row = BusinessSettings(
-            business_id=business_id,
-            settings_json=json.dumps(DEFAULT_SETTINGS),
-            demo_data_loaded=False
-        )
-
-        db.add(row)
-        db.flush()
+        return DEFAULT_SETTINGS.copy()
 
     try:
         saved = json.loads(row.settings_json or "{}")
@@ -101,7 +96,8 @@ def get_preferences(db, business_id=BUSINESS_ID):
     return preferences
 
 
-def save_preferences(db, preferences, business_id=BUSINESS_ID):
+def save_preferences(db, preferences, business_id=None):
+    business_id = access.require("admin", business_id)
 
     row = db.query(BusinessSettings).filter_by(
         business_id=business_id
@@ -135,4 +131,4 @@ def format_money(value, preferences):
 
     symbol = preferences.get("currency_symbol", "€")
 
-    return f"{symbol}{float(value):,.2f}"
+    return f"{symbol}{money(value):,.2f}"

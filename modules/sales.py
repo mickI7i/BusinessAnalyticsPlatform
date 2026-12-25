@@ -1,54 +1,55 @@
 
+from database import access
+from modules import ui
 import streamlit as st
 import pandas as pd
 
 from decimal import Decimal
-from datetime import datetime, date, time
-from modules.app_settings import get_preferences
+from datetime import datetime
 
 from database.connection import SessionLocal
+from modules.app_settings import get_preferences
+from modules.history import render_history
 from database.models import (
     Product,
     Sale,
     SaleItem,
-    StockMovement,
 )
 
 from modules.inventory_costing import (
     money,
-    consume_stock,
+    post_stock,
+    line_vat_amount,
     get_inventory_settings,
 )
 
 
-BUSINESS_ID = 1
+def show_sales(preferences=None):
+    access.require("operate")
 
-
-def show_sales():
-
-    st.title("Sales Management")
-    st.caption("Create transactions and review your sales history.")
+    sq = (preferences or {}).get("language") == "Albanian"
+    symbol = (preferences or {}).get("currency_symbol", "€")
+    ui.heading("Shitjet" if sq else "Sales",
+               "Regjistroni shitje, kontrolloni stokun dhe shikoni transaksionet e mëparshme." if sq else
+               "Build a sale, check available stock and review previous transactions.")
 
     with SessionLocal() as db:
 
-        settings = get_inventory_settings(db, BUSINESS_ID)
+        settings = get_inventory_settings(db, access.require(), create=False)
 
-        st.info(
-            f"Inventory costing method currently in use: "
-            f"**{settings.costing_method}**"
-        )
+        st.caption(("Metoda e kostos" if sq else "Inventory costing") + f" · {settings.costing_method}")
 
         products = db.query(Product).filter_by(
-            business_id=BUSINESS_ID,
+            business_id=access.require(),
             is_active=True
         ).order_by(Product.name).all()
 
         product_map = {p.id: p for p in products}
 
-        st.subheader("Create a Sale")
+        st.subheader("Shitje e re" if sq else "New sale")
 
         if not products:
-            st.warning("Add products before recording a sale.")
+            st.warning("Open Products to add your first item, then record a purchase to bring it into stock.")
         else:
 
             product_options = {
@@ -59,70 +60,74 @@ def show_sales():
             if "sales_cart" not in st.session_state:
                 st.session_state.sales_cart = []
 
-            col1, col2, col3 = st.columns([3, 1, 1])
+            with st.container(border=True):
+                col1, col2, col3 = st.columns([2.5, 1.2, 1])
 
-            with col1:
-                selected_label = st.selectbox(
-                    "Product",
-                    list(product_options.keys()),
-                    key="sales_product_select"
+                with col1:
+                    selected_label = st.selectbox(
+                        "Produkti" if sq else "Product",
+                        list(product_options.keys()),
+                        key="sales_product_select"
+                    )
+
+                selected_product_id = product_options[selected_label]
+                selected_product = product_map[selected_product_id]
+
+                with col2:
+                    quantity = st.number_input(
+                        "Sasia" if sq else "Quantity",
+                        min_value=1,
+                        value=1,
+                        step=1,
+                        key="sales_quantity"
+                    )
+
+                with col3:
+                    if preferences is None:
+                        preferences = get_preferences(db, access.require())
+                    vat_options = [0, 8 , 18]
+
+                    default_vat = int (
+                        preferences.get("default_vat_rate", 18)
+                    )
+                    vat_rate = st.selectbox(
+                        "Norma e TVSH-së (%)" if sq else "VAT Rate (%)",
+                        vat_options,
+                        index=vat_options.index(
+                            default_vat if default_vat in vat_options else 18
+                        ),
+                        key="sales_vat"
+                    )
+
+
+                st.caption(
+                    ("Çmimi për njësi" if sq else "Selling price per unit") +
+                    f" · {symbol}{selected_product.selling_price:,.2f}"
                 )
 
-            selected_product_id = product_options[selected_label]
-            selected_product = product_map[selected_product_id]
+                if st.button("Shto produkt" if sq else "Add Product to Sale", icon=":material/add_shopping_cart:", type="primary"):
+                    existing = next(
+                        (
+                            item for item in st.session_state.sales_cart
+                            if item["product_id"] == selected_product_id
+                            and item["vat_rate"] == vat_rate
+                        ),
+                        None
+                    )
 
-            with col2:
-                quantity = st.number_input(
-                    "Quantity",
-                    min_value=1,
-                    value=1,
-                    step=1,
-                    key="sales_quantity"
-                )
+                    if existing:
+                        existing["quantity"] += int(quantity)
+                    else:
+                        st.session_state.sales_cart.append({
+                            "product_id": selected_product_id,
+                            "quantity": int(quantity),
+                            "vat_rate": int(vat_rate)
+                        })
 
-            with col3:
-                preferences = get_preferences(db, BUSINESS_ID)
-                vat_options = [0, 8 , 18]
+                    st.rerun()
 
-                default_vat = int (
-                    preferences.get("default_vat_rate", 18)
-                )
-                vat_rate = st.selectbox(
-                    "VAT Rate (%)",
-                    vat_options,
-                    index=vat_options.index(
-                        default_vat if default_vat in vat_options else 18
-                    ),
-                    key="sales_vat"
-                )
-              
-
-            st.caption(
-                f"Selling price: €{selected_product.selling_price:,.2f} "
-                f"per unit."
-            )
-
-            if st.button("Add Product to Sale", type="secondary"):
-                existing = next(
-                    (
-                        item for item in st.session_state.sales_cart
-                        if item["product_id"] == selected_product_id
-                        and item["vat_rate"] == vat_rate
-                    ),
-                    None
-                )
-
-                if existing:
-                    existing["quantity"] += int(quantity)
-                else:
-                    st.session_state.sales_cart.append({
-                        "product_id": selected_product_id,
-                        "quantity": int(quantity),
-                        "vat_rate": int(vat_rate)
-                    })
-
-                st.rerun()
-
+            if not st.session_state.sales_cart:
+                st.caption("Shporta është bosh." if sq else "Your cart is empty. Add an item to review the total before posting.")
             if st.session_state.sales_cart:
 
                 st.markdown("#### Current Sale")
@@ -143,11 +148,7 @@ def show_sales():
                         * item["quantity"]
                     )
 
-                    line_vat = (
-                        line_subtotal
-                        * Decimal(item["vat_rate"])
-                        / Decimal("100")
-                    )
+                    line_vat = line_vat_amount(line_subtotal, item["vat_rate"])
 
                     subtotal += line_subtotal
                     vat_total += line_vat
@@ -164,20 +165,20 @@ def show_sales():
 
                 st.dataframe(
                     pd.DataFrame(cart_rows),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True
                 )
 
                 total = subtotal + vat_total
 
                 col1, col2, col3 = st.columns(3)
-                col1.metric("Subtotal", f"€{money(subtotal):,.2f}")
-                col2.metric("VAT", f"€{money(vat_total):,.2f}")
-                col3.metric("Total", f"€{money(total):,.2f}")
+                col1.metric("Subtotal", f"{symbol}{money(subtotal):,.2f}")
+                col2.metric("VAT", f"{symbol}{money(vat_total):,.2f}")
+                col3.metric("Total", f"{symbol}{money(total):,.2f}")
 
                 col1, col2 = st.columns(2)
 
-                if col1.button("Complete Sale", type="primary"):
+                if col1.button("Përfundo shitjen" if sq else "Complete Sale", type="primary"):
                     try:
                         # Check total required quantity per product first.
                         required = {}
@@ -199,7 +200,7 @@ def show_sales():
                                 )
 
                         sale = Sale(
-                            business_id=BUSINESS_ID,
+                            business_id=access.require(),
                             sale_date=datetime.now(),
                             subtotal=money(subtotal),
                             vat_amount=money(vat_total),
@@ -209,26 +210,21 @@ def show_sales():
                         db.add(sale)
                         db.flush()
 
-                        for item in st.session_state.sales_cart:
+                        for line_number, item in enumerate(st.session_state.sales_cart, 1):
                             product = product_map[item["product_id"]]
                             qty = item["quantity"]
 
-                            _, actual_unit_cost = consume_stock(
-                                db,
-                                product,
-                                qty,
-                                settings.costing_method
+                            line_cost, actual_unit_cost = post_stock(
+                                db, access.require(), product, "Sale", qty,
+                                method=settings.costing_method, source_id=sale.id,
+                                line_number=line_number,
                             )
 
                             line_subtotal = (
                                 Decimal(product.selling_price) * qty
                             )
 
-                            line_vat = (
-                                line_subtotal
-                                * Decimal(item["vat_rate"])
-                                / Decimal("100")
-                            )
+                            line_vat = line_vat_amount(line_subtotal, item["vat_rate"])
 
                             line_total = line_subtotal + line_vat
 
@@ -239,6 +235,7 @@ def show_sales():
                                     quantity=qty,
                                     unit_price=money(product.selling_price),
                                     cost_price=actual_unit_cost,
+                                    line_cost=line_cost,
                                     vat_rate=Decimal(str(item["vat_rate"])),
                                     subtotal=money(line_subtotal),
                                     vat_amount=money(line_vat),
@@ -246,164 +243,21 @@ def show_sales():
                                 )
                             )
 
-                            db.add(
-                                StockMovement(
-                                    business_id=BUSINESS_ID,
-                                    product_id=product.id,
-                                    movement_type="Sale",
-                                    quantity_change=-qty,
-                                    quantity_after=product.stock_quantity,
-                                    notes=f"Sale #{sale.id}"
-                                )
-                            )
-
                         db.commit()
 
                         st.session_state.sales_cart = []
 
-                        st.success(
-                            f"Sale #{sale.id} completed and saved."
+                        ui.confirmed(
+                            f"Shitja nr. {sale.id} u ruajt." if sq else f"Sale #{sale.id} completed and saved."
                         )
-                        st.rerun()
 
                     except Exception as error:
                         db.rollback()
                         st.error(f"Sale was not saved: {error}")
 
-                if col2.button("Clear Sale"):
+                if col2.button("Pastro shportën" if sq else "Clear Sale"):
                     st.session_state.sales_cart = []
                     st.rerun()
 
         st.divider()
-
-        st.subheader("Sales History")
-
-        all_sales = db.query(Sale).filter_by(
-            business_id=BUSINESS_ID
-        ).order_by(Sale.sale_date.desc()).all()
-
-        search_col, date_col1, date_col2 = st.columns([2, 1, 1])
-
-        search_text = search_col.text_input(
-            "Search by sale ID or product"
-        )
-
-        start_date = date_col1.date_input(
-            "From",
-            value=date.today().replace(day=1),
-            key="sales_filter_from"
-        )
-
-        end_date = date_col2.date_input(
-            "To",
-            value=date.today(),
-            key="sales_filter_to"
-        )
-
-        if start_date > end_date:
-            st.error("The start date cannot be after the end date.")
-            return
-
-        filtered_sales = []
-
-        for sale in all_sales:
-
-            sale_day = sale.sale_date.date()
-
-            if not (start_date <= sale_day <= end_date):
-                continue
-
-            if search_text.strip():
-
-                term = search_text.strip().casefold()
-
-                matches_id = term.isdigit() and sale.id == int(term)
-
-                matches_product = any(
-                    term in item.product.name.casefold()
-                    or term in item.product.sku.casefold()
-                    for item in sale.items
-                )
-
-                if not matches_id and not matches_product:
-                    continue
-
-            filtered_sales.append(sale)
-
-        st.caption(f"{len(filtered_sales)} matching transactions")
-
-        if filtered_sales:
-
-            rows = []
-
-            for sale in filtered_sales:
-                rows.append({
-                    "Sale ID": sale.id,
-                    "Date": sale.sale_date.strftime("%Y-%m-%d %H:%M"),
-                    "Items": len(sale.items),
-                    "Units": sum(i.quantity for i in sale.items),
-                    "Subtotal": float(sale.subtotal),
-                    "VAT": float(sale.vat_amount),
-                    "Total": float(sale.total),
-                    "COGS": sum(
-                        float(i.cost_price) * i.quantity
-                        for i in sale.items
-                    )
-                })
-
-            st.dataframe(
-                pd.DataFrame(rows),
-                use_container_width=True,
-                hide_index=True
-            )
-
-            sale_ids = [sale.id for sale in filtered_sales]
-
-            selected_sale_id = st.selectbox(
-                "View transaction details",
-                sale_ids,
-                format_func=lambda value: f"Sale #{value}"
-            )
-
-            selected_sale = next(
-                sale for sale in filtered_sales
-                if sale.id == selected_sale_id
-            )
-
-            with st.expander(
-                f"Details for Sale #{selected_sale.id}",
-                expanded=True
-            ):
-
-                st.write(
-                    f"**Date:** "
-                    f"{selected_sale.sale_date.strftime('%Y-%m-%d %H:%M')}"
-                )
-
-                detail_rows = []
-
-                for item in selected_sale.items:
-                    detail_rows.append({
-                        "Product": item.product.name,
-                        "SKU": item.product.sku,
-                        "Quantity": item.quantity,
-                        "Unit Price": float(item.unit_price),
-                        "Unit Cost": float(item.cost_price),
-                        "VAT %": float(item.vat_rate),
-                        "Subtotal": float(item.subtotal),
-                        "VAT": float(item.vat_amount),
-                        "Total": float(item.total)
-                    })
-
-                st.dataframe(
-                    pd.DataFrame(detail_rows),
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                st.write(
-                    f"**Sale total:** €{selected_sale.total:,.2f}"
-                )
-
-        else:
-            st.info("No transactions match these filters.")
+        render_history(db, access.require(), "Sales", preferences, embedded=True)

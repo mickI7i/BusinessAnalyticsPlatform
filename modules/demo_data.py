@@ -1,7 +1,8 @@
+from database import access
 import random
 
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 
 from database.models import (
     Product,
@@ -11,19 +12,11 @@ from database.models import (
     Purchase,
     PurchaseItem,
     StockMovement,
-    InventoryCostLayer,
     BusinessSettings
 )
+from modules.inventory_costing import consume_stock, receive_stock, line_vat_amount, money
 
 
-BUSINESS_ID = 1
-
-
-def money(value):
-    return Decimal(str(value)).quantize(
-        Decimal("0.01"),
-        rounding=ROUND_HALF_UP
-    )
 
 
 def month_start(year, month):
@@ -47,7 +40,8 @@ def previous_months(count=12):
     return months
 
 
-def load_demo_dataset(db, business_id=BUSINESS_ID):
+def load_demo_dataset(db, business_id=None):
+    business_id = access.require("admin", business_id)
 
     existing_products = db.query(Product).filter_by(
         business_id=business_id
@@ -111,11 +105,6 @@ def load_demo_dataset(db, business_id=BUSINESS_ID):
         products.append(product)
 
     db.flush()
-
-    # Each product has its own FIFO cost-layer queue.
-    layers = {
-        product.id: [] for product in products
-    }
 
     suppliers = [
         "TechSource Distribution",
@@ -192,24 +181,9 @@ def load_demo_dataset(db, business_id=BUSINESS_ID):
                 )
             )
 
-            product.stock_quantity += quantity
-
-            layers[product.id].append({
-                "remaining": quantity,
-                "unit_cost": unit_cost
-            })
-
-            db.add(
-                InventoryCostLayer(
-                    business_id=business_id,
-                    product_id=product.id,
-                    received_at=purchase_date,
-                    quantity_received=Decimal(quantity),
-                    quantity_remaining=Decimal(quantity),
-                    unit_cost=unit_cost,
-                    source_type="Purchase",
-                    source_id=purchase.id
-                )
+            receive_stock(
+                db, product, quantity, unit_cost,
+                source_id=purchase.id, received_at=purchase_date
             )
 
             db.add(
@@ -273,41 +247,8 @@ def load_demo_dataset(db, business_id=BUSINESS_ID):
                     rng.randint(1, 4)
                 )
 
-                remaining_to_consume = quantity
-                total_cost = Decimal("0")
-
-                # Consume FIFO layers for historical COGS.
-                for layer in layers[product.id]:
-
-                    if remaining_to_consume <= 0:
-                        break
-
-                    available_layer = layer["remaining"]
-
-                    if available_layer <= 0:
-                        continue
-
-                    taken = min(
-                        available_layer,
-                        remaining_to_consume
-                    )
-
-                    total_cost += (
-                        Decimal(taken)
-                        * Decimal(layer["unit_cost"])
-                    )
-
-                    layer["remaining"] -= taken
-                    remaining_to_consume -= taken
-
-                if remaining_to_consume:
-                    continue
-
-                product.stock_quantity -= quantity
-
-                actual_unit_cost = money(
-                    total_cost / Decimal(quantity)
-                )
+                # The demo history always uses FIFO, independent of current settings.
+                line_cost, actual_unit_cost = consume_stock(db, product, quantity, method="FIFO")
 
                 subtotal = money(
                     Decimal(product.selling_price) * quantity
@@ -315,11 +256,7 @@ def load_demo_dataset(db, business_id=BUSINESS_ID):
 
                 vat_rate = rng.choice([8, 18])
 
-                vat_amount = money(
-                    subtotal
-                    * Decimal(vat_rate)
-                    / Decimal("100")
-                )
+                vat_amount = line_vat_amount(subtotal, vat_rate)
 
                 line_total = subtotal + vat_amount
 
@@ -331,6 +268,7 @@ def load_demo_dataset(db, business_id=BUSINESS_ID):
                     "product": product,
                     "quantity": quantity,
                     "unit_cost": actual_unit_cost,
+                    "line_cost": line_cost,
                     "subtotal": subtotal,
                     "vat_rate": vat_rate,
                     "vat_amount": vat_amount,
@@ -362,6 +300,7 @@ def load_demo_dataset(db, business_id=BUSINESS_ID):
                         quantity=line["quantity"],
                         unit_price=money(product.selling_price),
                         cost_price=line["unit_cost"],
+                        line_cost=line["line_cost"],
                         vat_rate=Decimal(line["vat_rate"]),
                         subtotal=line["subtotal"],
                         vat_amount=line["vat_amount"],
@@ -414,8 +353,10 @@ def load_demo_dataset(db, business_id=BUSINESS_ID):
         business_id=business_id
     ).first()
 
-    if settings_row is not None:
-        settings_row.demo_data_loaded = True
+    if settings_row is None:
+        settings_row = BusinessSettings(business_id=business_id)
+        db.add(settings_row)
+    settings_row.demo_data_loaded = True
 
     db.commit()
 

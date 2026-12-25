@@ -1,11 +1,15 @@
 
+from database import access
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 
 from database.models import (
     Product,
     InventoryCostLayer,
     InventorySettings,
+    StockMovement,
+    Sale,
+    Purchase,
 )
 
 
@@ -18,6 +22,10 @@ def money(value):
         TWO_PLACES,
         rounding=ROUND_HALF_UP
     )
+
+
+def line_vat_amount(subtotal, rate):
+    return money(subtotal * Decimal(str(rate)) / 100)
 
 
 def precise_cost(value):
@@ -34,7 +42,8 @@ def precise_quantity(value):
     )
 
 
-def get_inventory_settings(db, business_id):
+def get_inventory_settings(db, business_id, *, create=True):
+    access.require("operate" if create else "read", business_id)
     settings = db.query(InventorySettings).filter_by(
         business_id=business_id
     ).first()
@@ -44,14 +53,17 @@ def get_inventory_settings(db, business_id):
             business_id=business_id,
             costing_method="FIFO"
         )
-        db.add(settings)
-        db.flush()
+        if create:
+            db.add(settings)
+            db.flush()
 
     return settings
 
 
-def get_cost_layers(db, product_id):
+def get_cost_layers(db, product_id, business_id=None):
+    business_id = access.require("read", business_id)
     return db.query(InventoryCostLayer).filter(
+        InventoryCostLayer.business_id == business_id,
         InventoryCostLayer.product_id == product_id,
         InventoryCostLayer.quantity_remaining > 0
     ).order_by(
@@ -68,8 +80,9 @@ def ensure_opening_layer(db, product):
     Its unit cost comes from Product.cost_price. It is not
     reconstructed historical purchase data.
     """
+    access.require("operate", product.business_id)
 
-    layers = get_cost_layers(db, product.id)
+    layers = get_cost_layers(db, product.id, product.business_id)
 
     layer_quantity = sum(
         (Decimal(layer.quantity_remaining) for layer in layers),
@@ -103,6 +116,7 @@ def ensure_opening_layer(db, product):
 
 
 def set_costing_method(db, business_id, method):
+    business_id = access.require("operate", business_id)
     if method not in ("FIFO", "LIFO", "Weighted Average"):
         raise ValueError("Invalid inventory costing method.")
 
@@ -125,8 +139,11 @@ def receive_stock(
     quantity,
     unit_cost,
     source_type="Purchase",
-    source_id=None
+    source_id=None,
+    *,
+    received_at=None
 ):
+    access.require("operate", product.business_id)
     quantity = int(quantity)
     unit_cost = precise_cost(unit_cost)
 
@@ -144,7 +161,7 @@ def receive_stock(
         InventoryCostLayer(
             business_id=product.business_id,
             product_id=product.id,
-            received_at=datetime.now(),
+            received_at=received_at if received_at is not None else datetime.now(),
             quantity_received=Decimal(quantity),
             quantity_remaining=Decimal(quantity),
             unit_cost=unit_cost,
@@ -154,6 +171,48 @@ def receive_stock(
     )
 
     db.flush()
+
+
+def layer_value(layer):
+    if layer.remaining_value is not None:
+        return layer.remaining_value
+    return layer.quantity_remaining * layer.unit_cost
+
+
+def _weighted_sale(layers, quantity, requested, opening):
+    """Round cumulative shares so the final boundary absorbs all residuals."""
+    cost = money(opening * requested / quantity)
+    closing = opening - cost
+    cumulative = allocated = Decimal(0)
+    survivors = []
+    for layer in layers:
+        cumulative += layer.quantity_remaining
+        boundary = precise_quantity(cumulative * requested / quantity)
+        taken = boundary - allocated
+        allocated = boundary
+        value = layer_value(layer)
+        layer.quantity_remaining -= taken
+        if layer.quantity_remaining < 0 or taken < 0:
+            raise ValueError("Invalid weighted quantity allocation.")
+        layer.remaining_value = Decimal(0)
+        if layer.quantity_remaining:
+            survivors.append((layer, value))
+
+    # Preserve relative value shares among surviving receipts. If all valued
+    # receipts rounded out, distribute the last residual by surviving quantity.
+    weight = sum(value for _, value in survivors)
+    if survivors and not weight:
+        survivors = [(layer, layer.quantity_remaining) for layer, _ in survivors]
+        weight = sum(value for _, value in survivors)
+    cumulative = assigned = Decimal(0)
+    for layer, value in survivors:
+        cumulative += value
+        boundary = money(closing * cumulative / weight)
+        layer.remaining_value = boundary - assigned
+        assigned = boundary
+    if allocated != requested or assigned != closing:
+        raise ValueError("Weighted allocation did not conserve quantity and value.")
+    return cost
 
 
 def consume_stock(db, product, quantity, method=None):
@@ -166,6 +225,7 @@ def consume_stock(db, product, quantity, method=None):
 
     The original layer costs are preserved.
     """
+    access.require("operate", product.business_id)
 
     quantity = int(quantity)
 
@@ -178,12 +238,11 @@ def consume_stock(db, product, quantity, method=None):
             f"Available: {product.stock_quantity}."
         )
 
-    settings = get_inventory_settings(db, product.business_id)
-    method = method or settings.costing_method
+    method = method or get_inventory_settings(db, product.business_id).costing_method
 
     ensure_opening_layer(db, product)
 
-    layers = get_cost_layers(db, product.id)
+    layers = get_cost_layers(db, product.id, product.business_id)
 
     total_layer_quantity = sum(
         (Decimal(layer.quantity_remaining) for layer in layers),
@@ -198,57 +257,15 @@ def consume_stock(db, product, quantity, method=None):
             "available stock. Reconcile inventory before selling."
         )
 
-    total_inventory_value = sum(
-        (
-            Decimal(layer.quantity_remaining)
-            * Decimal(layer.unit_cost)
-            for layer in layers
-        ),
-        Decimal("0")
-    )
-
     total_cost = Decimal("0")
 
     if method == "Weighted Average":
-
-        average_cost = (
-            total_inventory_value / total_layer_quantity
-        )
-
-        total_cost = average_cost * requested
-        remaining_to_allocate = requested
-
-        # Reduce each layer proportionally, preserving its original cost.
-        for index, layer in enumerate(layers):
-
-            layer_quantity = Decimal(layer.quantity_remaining)
-
-            if index == len(layers) - 1:
-                taken = remaining_to_allocate
-            else:
-                taken = (
-                    layer_quantity
-                    / total_layer_quantity
-                    * requested
-                ).quantize(
-                    FOUR_PLACES,
-                    rounding=ROUND_HALF_UP
-                )
-
-                taken = min(taken, remaining_to_allocate)
-
-            taken = min(taken, layer_quantity)
-
-            layer.quantity_remaining = precise_quantity(
-                layer_quantity - taken
-            )
-
-            remaining_to_allocate -= taken
-
-        if remaining_to_allocate > 0:
-            raise ValueError(
-                "Unable to allocate weighted-average stock consumption."
-            )
+        opening = money(sum(layer_value(layer) for layer in layers))
+        # Products of two NUMERIC(22,2) balances can exceed the default
+        # Decimal precision before division by the total weight.
+        with localcontext() as context:
+            context.prec = 52
+            total_cost = _weighted_sale(layers, total_layer_quantity, requested, opening)
 
     else:
 
@@ -276,7 +293,13 @@ def consume_stock(db, product, quantity, method=None):
             available = Decimal(layer.quantity_remaining)
             taken = min(available, remaining)
 
-            total_cost += taken * Decimal(layer.unit_cost)
+            if layer.remaining_value is None:
+                total_cost += taken * Decimal(layer.unit_cost)
+            else:
+                # A previous weighted sale assigned this receipt a cent balance.
+                share = money(layer.remaining_value * taken / available)
+                total_cost += share
+                layer.remaining_value -= share
 
             layer.quantity_remaining = precise_quantity(
                 available - taken
@@ -299,21 +322,99 @@ def consume_stock(db, product, quantity, method=None):
 
 def inventory_valuation(db, product):
     ensure_opening_layer(db, product)
-
-    layers = get_cost_layers(db, product.id)
-
-    quantity = sum(
-        (Decimal(layer.quantity_remaining) for layer in layers),
-        Decimal("0")
+    layers = get_cost_layers(db, product.id, product.business_id)
+    return sum((layer.quantity_remaining for layer in layers), Decimal(0)), money(
+        sum(layer_value(layer) for layer in layers)
     )
 
-    value = sum(
-        (
-            Decimal(layer.quantity_remaining)
-            * Decimal(layer.unit_cost)
-            for layer in layers
-        ),
-        Decimal("0")
-    )
 
-    return quantity, money(value)
+def inventory_previews(db, business_id, products):
+    """Estimate missing opening layers without mutating inventory on a page view."""
+    business_id = access.require("read", business_id)
+    totals = {}
+    layer = InventoryCostLayer
+    rows = db.query(
+        layer.product_id, layer.quantity_remaining, layer.unit_cost, layer.remaining_value
+    ).join(Product, Product.id == layer.product_id).filter(
+        layer.business_id == business_id, Product.business_id == business_id,
+        Product.is_active, layer.quantity_remaining > 0,
+    )
+    for row in rows:
+        quantity, value = totals.get(row.product_id, (0, 0))
+        totals[row.product_id] = quantity + row.quantity_remaining, value + layer_value(row)
+
+    previews = {}
+    for product in products:
+        if product.business_id != business_id:
+            raise ValueError("Invalid product for this business.")
+        quantity, value = totals.get(product.id, (0, 0))
+        missing = product.stock_quantity - quantity
+        if missing < 0:
+            raise ValueError(f"Cost layers exceed stock for {product.name}. Reconcile inventory.")
+        previews[product.id] = money(value + missing * product.cost_price)
+    return previews
+
+
+# A versioned prefix keeps existing movement types and historical notes intact.
+AUDIT_PREFIX = "Stock v1 | "
+
+
+def post_stock(db, business_id, product, kind, quantity, *, unit_cost=None,
+               source_id=None, notes=None, method=None, line_number=1):
+    """Post one real stock change. The caller owns the transaction and rollback."""
+    if product.business_id != business_id or product.id is None:
+        raise ValueError("Invalid product for this business.")
+    business_id = access.require("operate", business_id)
+    if quantity != int(quantity) or quantity < 0:
+        raise ValueError("Expected a non-negative whole quantity.")
+    # Serialize changes on SQL Server. Reject stale forms instead of overwriting stock.
+    current = db.query(Product.stock_quantity).filter_by(
+        business_id=business_id, id=product.id, is_active=True
+    ).with_hint(Product, "WITH (UPDLOCK)", dialect_name="mssql").scalar()
+    if current is None or current != product.stock_quantity:
+        raise ValueError("Stock changed or product unavailable. Refresh and retry.")
+
+    if kind == "Set Stock Level":
+        delta = int(quantity) - current
+    elif kind in ("Sale", "Stock Out"):
+        delta = -int(quantity)
+    elif kind in ("Purchase", "Import", "Stock In"):
+        delta = int(quantity)
+    else:
+        raise ValueError("Unknown stock operation.")
+    if not delta:
+        return None
+
+    if kind in ("Sale", "Purchase"):
+        source = Sale if kind == "Sale" else Purchase
+        if not source_id or not db.query(source.id).filter_by(
+            business_id=business_id, id=source_id
+        ).scalar():
+            raise ValueError("Invalid transaction reference for this business.")
+        # The product lock above serializes duplicate checks for the same line.
+        # A cart may legitimately contain the same product at two VAT rates.
+        reference = f"{kind} #{source_id} (line {line_number})"
+        duplicate = db.query(StockMovement.id).filter_by(
+            business_id=business_id, product_id=product.id, movement_type=kind,
+        ).filter(StockMovement.notes.startswith(AUDIT_PREFIX + reference)).first()
+        if duplicate:
+            raise ValueError("This stock movement has already been posted.")
+        notes = reference + (f" from {notes}" if notes else "")
+    description = AUDIT_PREFIX + (notes or "").strip()
+    if len(description) > 250:
+        raise ValueError("Movement description exceeds 250 characters.")
+
+    result = None
+    if delta > 0:
+        receive_stock(db, product, delta, unit_cost,
+                      source_type=kind if kind in ("Purchase", "Import") else "Adjustment",
+                      source_id=source_id)
+    else:
+        result = consume_stock(db, product, -delta, method)
+
+    db.add(StockMovement(
+        business_id=business_id, product_id=product.id, movement_type=kind,
+        quantity_change=delta, quantity_after=product.stock_quantity, notes=description,
+    ))
+    db.flush()
+    return result

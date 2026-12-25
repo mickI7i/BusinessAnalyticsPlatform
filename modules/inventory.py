@@ -1,36 +1,37 @@
 
+from database import access
+from modules import ui
 import streamlit as st
 import pandas as pd
 
-from datetime import date
 from decimal import Decimal
 
 from database.connection import SessionLocal
-from database.models import Product, StockMovement
+from modules.history import render_history
+from database.models import Product
 
 from modules.inventory_costing import (
     money,
+    post_stock,
     get_inventory_settings,
     set_costing_method,
-    ensure_opening_layer,
-    inventory_valuation,
-    receive_stock,
-    consume_stock,
+    inventory_previews,
 )
 
 
-BUSINESS_ID = 1
+def show_inventory(preferences=None):
+    access.require("operate")
 
-
-def show_inventory():
-
-    st.title("Inventory Management")
-    st.caption("Manage stock, valuation methods and stock movements.")
+    sq = (preferences or {}).get("language") == "Albanian"
+    symbol = (preferences or {}).get("currency_symbol", "€")
+    ui.heading("Inventari" if sq else "Inventory",
+               "Kontrolloni stokun, caktoni pragjet dhe regjistroni ndryshimet." if sq else
+               "Review stock, set alerts and record adjustments.")
 
     with SessionLocal() as db:
 
         products = db.query(Product).filter_by(
-            business_id=BUSINESS_ID,
+            business_id=access.require(),
             is_active=True
         ).order_by(Product.name).all()
 
@@ -38,51 +39,13 @@ def show_inventory():
             st.info("Add products before managing inventory.")
             return
 
-        settings = get_inventory_settings(db, BUSINESS_ID)
+        settings = get_inventory_settings(db, access.require(), create=False)
 
-        for product in products:
-            ensure_opening_layer(db, product)
-
-        db.flush()
-        db.commit()
-
-        st.subheader("Inventory Costing Method")
-
-        methods = ["FIFO", "LIFO", "Weighted Average"]
-
-        selected_method = st.selectbox(
-            "Choose how inventory costs are calculated",
-            methods,
-            index=methods.index(settings.costing_method)
-        )
-
-        if st.button("Save Costing Method"):
-            try:
-                set_costing_method(
-                    db,
-                    BUSINESS_ID,
-                    selected_method
-                )
-                db.commit()
-                st.success(
-                    f"Costing method saved: {selected_method}"
-                )
-                st.rerun()
-            except Exception as error:
-                db.rollback()
-                st.error(f"Could not update costing method: {error}")
-
-        st.caption(
-            "Changing the method affects future stock consumption. "
-            "It does not rewrite the cost of completed historical sales."
-        )
-
-        st.divider()
-
+        previews = inventory_previews(db, access.require(), products)
         inventory_rows = []
 
         for product in products:
-            quantity, value = inventory_valuation(db, product)
+            quantity, value = product.stock_quantity, previews[product.id]
 
             inventory_rows.append({
                 "ID": product.id,
@@ -92,9 +55,9 @@ def show_inventory():
                 "Stock": product.stock_quantity,
                 "Low Stock At": product.low_stock_threshold,
                 "Average / Listed Cost": (
-                    float(value / quantity) if quantity else 0
+                    money(value / quantity) if quantity else money(0)
                 ),
-                "Inventory Value": float(value)
+                "Inventory Value": value
             })
 
         inventory = pd.DataFrame(inventory_rows)
@@ -107,244 +70,165 @@ def show_inventory():
         )
 
         col1, col2, col3 = st.columns(3)
-        col1.metric("Active Products", len(products))
-        col2.metric("Units in Stock", total_units)
-        col3.metric("Inventory Value", f"€{total_value:,.2f}")
+        col1.metric("Produkte aktive" if sq else "Active Products", len(products))
+        col2.metric("Njësi në stok" if sq else "Units in Stock", total_units)
+        col3.metric("Vlera e inventarit" if sq else "Inventory Value", f"{symbol}{total_value:,.2f}")
 
         if low_count:
-            st.warning(f"{low_count} product(s) are at or below their low-stock threshold.")
+            ui.low_stock_notice(low_count, sq)
         else:
             st.success("All products are above their low-stock thresholds.")
 
-        st.divider()
-
-        st.subheader("Low-Stock Products")
-
-        low_rows = [
-            {
-                "SKU": p.sku,
-                "Product": p.name,
-                "Current Stock": p.stock_quantity,
-                "Threshold": p.low_stock_threshold
-            }
-            for p in products
-            if p.stock_quantity <= p.low_stock_threshold
-        ]
-
-        if low_rows:
+        levels, adjustments, thresholds, costing = st.tabs(
+            ["Stoku", "Rregullime", "Pragjet", "Kostoja"] if sq else
+            ["Current stock", "Adjust stock", "Stock alerts", "Costing method"])
+        with levels:
             st.dataframe(
-                pd.DataFrame(low_rows),
-                use_container_width=True,
+                inventory.drop(columns=["ID"]),
+                column_config=ui.money_columns("Average / Listed Cost", "Inventory Value"),
+                width="stretch",
                 hide_index=True
             )
-        else:
-            st.info("No products currently need restocking.")
 
-        st.divider()
+        with costing:
+            methods = ["FIFO", "LIFO", "Weighted Average"]
 
-        st.subheader("Configure Low-Stock Threshold")
-
-        product_options = {
-            f"{p.sku} - {p.name}": p.id for p in products
-        }
-
-        with st.form("threshold_form"):
-
-            threshold_label = st.selectbox(
-                "Product",
-                list(product_options.keys())
+            selected_method = st.selectbox(
+                "Zgjidhni metodën e llogaritjes së kostos" if sq else "Choose how inventory costs are calculated",
+                methods,
+                index=methods.index(settings.costing_method)
             )
 
-            threshold_product = next(
-                p for p in products
-                if p.id == product_options[threshold_label]
-            )
-
-            new_threshold = st.number_input(
-                "Alert when stock is at or below",
-                min_value=0,
-                max_value=1000000,
-                value=int(threshold_product.low_stock_threshold),
-                step=1
-            )
-
-            save_threshold = st.form_submit_button("Save Threshold")
-
-            if save_threshold:
-                threshold_product.low_stock_threshold = int(new_threshold)
-                db.commit()
-                st.success("Low-stock threshold updated.")
-                st.rerun()
-
-        st.divider()
-
-        st.subheader("Manual Stock Adjustment")
-
-        with st.form("stock_adjustment_form"):
-
-            selected_label = st.selectbox(
-                "Product",
-                list(product_options.keys()),
-                key="adjust_product"
-            )
-
-            product = next(
-                p for p in products
-                if p.id == product_options[selected_label]
-            )
-
-            movement_type = st.selectbox(
-                "Adjustment Type",
-                ["Stock In", "Stock Out", "Set Stock Level"]
-            )
-
-            quantity = st.number_input(
-                "Quantity",
-                min_value=0 if movement_type == "Set Stock Level" else 1,
-                value=1,
-                step=1
-            )
-
-            unit_cost = st.number_input(
-                "Unit cost for new stock (€)",
-                min_value=0.0,
-                value=float(product.cost_price),
-                step=0.50,
-                format="%.2f",
-                help="Used when adding stock. Existing stock keeps its existing cost layers."
-            )
-
-            notes = st.text_input("Reason / Notes")
-
-            save_adjustment = st.form_submit_button("Save Stock Adjustment")
-
-            if save_adjustment:
-
+            if st.button("Ruaj metodën" if sq else "Save Costing Method", type="primary"):
                 try:
-                    old_stock = product.stock_quantity
-
-                    if movement_type == "Stock In":
-                        difference = int(quantity)
-
-                    elif movement_type == "Stock Out":
-                        difference = -int(quantity)
-
-                    else:
-                        difference = int(quantity) - old_stock
-
-                    if difference == 0:
-                        st.info("No stock change was necessary.")
-
-                    elif difference > 0:
-                        receive_stock(
-                            db,
-                            product,
-                            difference,
-                            Decimal(str(unit_cost)),
-                            source_type="Adjustment"
-                        )
-
-                    else:
-                        consume_stock(
-                            db,
-                            product,
-                            abs(difference),
-                            settings.costing_method
-                        )
-
-                    if difference != 0:
-                        db.add(
-                            StockMovement(
-                                business_id=BUSINESS_ID,
-                                product_id=product.id,
-                                movement_type=movement_type,
-                                quantity_change=difference,
-                                quantity_after=product.stock_quantity,
-                                notes=notes.strip() or "Manual stock adjustment"
-                            )
-                        )
-
-                        db.commit()
-                        st.success("Stock adjustment saved.")
-                        st.rerun()
-
+                    set_costing_method(
+                        db,
+                        access.require(),
+                        selected_method
+                    )
+                    db.commit()
+                    ui.confirmed(
+                        f"Costing method saved: {selected_method}"
+                    )
                 except Exception as error:
                     db.rollback()
-                    st.error(f"Stock adjustment failed: {error}")
+                    st.error(f"Could not update costing method: {error}")
+
+            st.caption(
+                "Changing the method affects future stock consumption. "
+                "It does not rewrite the cost of completed historical sales."
+            )
+
+        with thresholds:
+            low_rows = [
+                {
+                    "SKU": p.sku,
+                    "Product": p.name,
+                    "Current Stock": p.stock_quantity,
+                    "Threshold": p.low_stock_threshold
+                }
+                for p in products
+                if p.stock_quantity <= p.low_stock_threshold
+            ]
+
+            if low_rows:
+                st.dataframe(
+                    pd.DataFrame(low_rows),
+                    width="stretch",
+                    hide_index=True
+                )
+            else:
+                st.info("No products currently need restocking.")
+
+            product_options = {
+                f"{p.sku} - {p.name}": p.id for p in products
+            }
+
+            with st.form("threshold_form"):
+
+                threshold_label = st.selectbox(
+                    "Produkti" if sq else "Product",
+                    list(product_options.keys())
+                )
+
+                threshold_product = next(
+                    p for p in products
+                    if p.id == product_options[threshold_label]
+                )
+
+                new_threshold = st.number_input(
+                    "Pragu i njoftimit për stok të ulët" if sq else "Alert when stock is at or below",
+                    min_value=0,
+                    max_value=1000000,
+                    value=int(threshold_product.low_stock_threshold),
+                    step=1
+                )
+
+                save_threshold = st.form_submit_button("Ruaj pragun" if sq else "Save Threshold", type="primary")
+
+                if save_threshold:
+                    threshold_product.low_stock_threshold = int(new_threshold)
+                    db.commit()
+                    ui.confirmed("Pragu u ruajt." if sq else "Low-stock threshold updated.")
+
+        with adjustments:
+            with st.form("stock_adjustment_form"):
+
+                selected_label = st.selectbox(
+                    "Produkti" if sq else "Product",
+                    list(product_options.keys()),
+                    key="adjust_product"
+                )
+
+                product = next(
+                    p for p in products
+                    if p.id == product_options[selected_label]
+                )
+
+                left, right = st.columns(2)
+                movement_type = left.selectbox(
+                    "Lloji i ndryshimit" if sq else "Adjustment Type",
+                    ["Stock In", "Stock Out", "Set Stock Level"]
+                )
+
+                quantity = right.number_input(
+                    "Sasia" if sq else "Quantity",
+                    min_value=0,
+                    value=1,
+                    step=1
+                )
+
+                unit_cost = st.number_input(
+                    f"Kostoja për njësi të re ({symbol})" if sq else f"Unit cost for new stock ({symbol})",
+                    min_value=0.0,
+                    value=float(product.cost_price),
+                    step=0.50,
+                    format="%.2f",
+                    help="Used when adding stock. Existing stock keeps its existing cost layers."
+                )
+
+                notes = st.text_input("Arsyeja / Shënime" if sq else "Reason / Notes")
+
+                save_adjustment = st.form_submit_button("Ruaj ndryshimin" if sq else "Save Stock Adjustment", type="primary")
+
+                if save_adjustment:
+
+                    try:
+                        before = product.stock_quantity
+                        post_stock(
+                            db, access.require(), product, movement_type, quantity,
+                            unit_cost=Decimal(str(unit_cost)), notes=notes.strip(),
+                            method=settings.costing_method,
+                        )
+                        if product.stock_quantity == before:
+                            st.info("No stock change was necessary.")
+                        else:
+                            db.commit()
+                            ui.confirmed("Stoku u përditësua." if sq else "Stock adjustment saved.")
+
+                    except Exception as error:
+                        db.rollback()
+                        st.error(f"Stock adjustment failed: {error}")
 
         st.divider()
-
-        st.subheader("Current Inventory")
-
-        st.dataframe(
-            inventory.drop(columns=["ID"]),
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.divider()
-
-        st.subheader("Stock Movement History")
-
-        movements = db.query(StockMovement).filter_by(
-            business_id=BUSINESS_ID
-        ).order_by(
-            StockMovement.created_at.desc()
-        ).all()
-
-        if movements:
-
-            movement_types = sorted({
-                m.movement_type for m in movements
-            })
-
-            filter_col1, filter_col2 = st.columns(2)
-
-            selected_type = filter_col1.selectbox(
-                "Movement type",
-                ["All"] + movement_types
-            )
-
-            movement_search = filter_col2.text_input(
-                "Search product or SKU"
-            )
-
-            movement_rows = []
-
-            for movement in movements:
-
-                if (
-                    selected_type != "All"
-                    and movement.movement_type != selected_type
-                ):
-                    continue
-
-                product = movement.product
-
-                if movement_search.strip():
-                    term = movement_search.casefold()
-
-                    if (
-                        term not in product.name.casefold()
-                        and term not in product.sku.casefold()
-                    ):
-                        continue
-
-                movement_rows.append({
-                    "Date": movement.created_at.strftime("%Y-%m-%d %H:%M"),
-                    "SKU": product.sku,
-                    "Product": product.name,
-                    "Movement": movement.movement_type,
-                    "Change": movement.quantity_change,
-                    "Stock After": movement.quantity_after,
-                    "Notes": movement.notes
-                })
-
-            st.dataframe(
-                pd.DataFrame(movement_rows),
-                use_container_width=True,
-                hide_index=True
-            )
-
-        else:
-            st.info("No stock movements have been recorded.")
+        render_history(db, access.require(), "Movements", preferences, embedded=True)

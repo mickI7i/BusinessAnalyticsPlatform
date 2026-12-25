@@ -1,6 +1,8 @@
 
 from __future__ import annotations
 
+from database import access
+from modules import ui
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -12,6 +14,9 @@ import pandas as pd
 import streamlit as st
 
 from database.connection import SessionLocal
+from modules.history import records as history_records, _csv_value
+from modules.downloads import download
+from modules.inventory_costing import line_vat_amount, money, post_stock
 from database.models import (
     Business,
     Expense,
@@ -20,10 +25,6 @@ from database.models import (
     SaleItem,
     StockMovement,
 )
-
-
-# Temporary default business until registration and login are implemented.
-BUSINESS_ID = 1
 
 
 IMPORT_FIELDS = {
@@ -126,7 +127,7 @@ def _as_decimal(value: object, field_name: str) -> Decimal:
     if not number.is_finite():
         raise ValueError(f"{field_name} must be a finite number.")
 
-    return number.quantize(Decimal("0.01"))
+    return money(number)
 
 
 def _as_integer(value: object, field_name: str, minimum: int = 0) -> int:
@@ -219,7 +220,7 @@ def suggest_column_mapping(
 
 def _existing_product_maps(db):
     products = db.query(Product).filter_by(
-        business_id=BUSINESS_ID,
+        business_id=access.require(),
         is_active=True,
     ).all()
 
@@ -238,6 +239,7 @@ def validate_import_rows(
     mapping: dict[str, str | None],
 ):
     """Validate imported rows and return valid records and errors."""
+    access.require("operate")
 
     config = IMPORT_FIELDS[dataset_type]
 
@@ -266,7 +268,7 @@ def validate_import_rows(
 
     elif dataset_type == "Products":
         existing_skus = db.query(Product.sku).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).all()
 
         product_by_sku = {
@@ -276,7 +278,7 @@ def validate_import_rows(
 
     elif dataset_type == "Expenses":
         existing_expenses = db.query(Expense).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).all()
 
         existing_expense_keys = {
@@ -556,14 +558,15 @@ def save_import_records(
     source_name: str,
 ) -> int:
     """Save a validated import batch in one transaction."""
+    access.require("operate")
 
     business = db.query(Business).filter_by(
-        id=BUSINESS_ID
+        id=access.require()
     ).first()
 
     if business is None:
         raise ValueError(
-            "The default business (ID 1) does not exist. "
+            "Business unavailable. "
             "Run database initialization first."
         )
 
@@ -578,13 +581,13 @@ def save_import_records(
             for record in records:
 
                 product = Product(
-                    business_id=BUSINESS_ID,
+                    business_id=access.require(),
                     sku=record["sku"],
                     name=record["name"],
                     category=record["category"],
                     cost_price=record["cost_price"],
                     selling_price=record["selling_price"],
-                    stock_quantity=record["stock_quantity"],
+                    stock_quantity=0,
                     low_stock_threshold=record["low_stock_threshold"],
                     is_active=True,
                 )
@@ -592,16 +595,12 @@ def save_import_records(
                 db.add(product)
                 db.flush()
 
-                if record["stock_quantity"] > 0:
-
-                    db.add(StockMovement(
-                        business_id=BUSINESS_ID,
-                        product_id=product.id,
-                        movement_type="Import",
-                        quantity_change=record["stock_quantity"],
-                        quantity_after=record["stock_quantity"],
+                if record["stock_quantity"]:
+                    post_stock(
+                        db, access.require(), product, "Import", record["stock_quantity"],
+                        unit_cost=product.cost_price,
                         notes=f"Opening stock imported from {source_name}",
-                    ))
+                    )
 
                 imported_count += 1
 
@@ -612,7 +611,7 @@ def save_import_records(
             for record in records:
 
                 db.add(Expense(
-                    business_id=BUSINESS_ID,
+                    business_id=access.require(),
                     description=record["description"],
                     category=record["category"],
                     amount=record["amount"],
@@ -625,6 +624,12 @@ def save_import_records(
 
         else:
 
+            # Recheck ownership at save time, even for previously validated rows.
+            owned = {pid for (pid,) in db.query(Product.id).filter_by(
+                business_id=access.require(), is_active=True
+            )}
+            if any(row["product_id"] not in owned for row in records):
+                raise ValueError("Invalid product for this business.")
             grouped = defaultdict(list)
 
             for record in records:
@@ -657,20 +662,12 @@ def save_import_records(
                 )
 
                 vat_amount = sum(
-                    (
-                        (
-                            line["unit_price"]
-                            * line["quantity"]
-                            * line["vat_rate"]
-                            / Decimal("100")
-                        ).quantize(Decimal("0.01"))
-                        for line in sale_lines
-                    ),
-                    Decimal("0.00"),
+                    line_vat_amount(line["unit_price"] * line["quantity"], line["vat_rate"])
+                    for line in sale_lines
                 )
 
                 sale = Sale(
-                    business_id=BUSINESS_ID,
+                    business_id=access.require(),
                     sale_date=sale_lines[0]["sale_date"],
                     subtotal=subtotal,
                     vat_amount=vat_amount,
@@ -686,11 +683,7 @@ def save_import_records(
                         line["unit_price"] * line["quantity"]
                     )
 
-                    line_vat = (
-                        line_subtotal
-                        * line["vat_rate"]
-                        / Decimal("100")
-                    ).quantize(Decimal("0.01"))
+                    line_vat = line_vat_amount(line_subtotal, line["vat_rate"])
 
                     db.add(SaleItem(
                         sale_id=sale.id,
@@ -717,13 +710,14 @@ def save_import_records(
 
 
 def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
+    access.require("operate")
 
     # PRODUCTS
 
     if dataset_type == "Products":
 
         products = db.query(Product).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).order_by(Product.id).all()
 
         return pd.DataFrame([{
@@ -742,9 +736,9 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
 
     if dataset_type == "Sales":
 
-        sales = db.query(Sale).filter_by(
-            business_id=BUSINESS_ID
-        ).order_by(Sale.sale_date, Sale.id).all()
+        sales = history_records(db, access.require(), "Sales").order_by(None).order_by(
+            Sale.sale_date, Sale.id
+        ).all()
 
         rows = []
 
@@ -760,6 +754,7 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
                     "Quantity": item.quantity,
                     "Unit Price": float(item.unit_price),
                     "Unit Cost": float(item.cost_price),
+                    "COGS": item.cogs,
                     "VAT Rate": float(item.vat_rate),
                     "Subtotal": float(item.subtotal),
                     "VAT Amount": float(item.vat_amount),
@@ -773,7 +768,7 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
     if dataset_type == "Expenses":
 
         expenses = db.query(Expense).filter_by(
-            business_id=BUSINESS_ID
+            business_id=access.require()
         ).order_by(Expense.expense_date, Expense.id).all()
 
         return pd.DataFrame([{
@@ -786,9 +781,7 @@ def build_export_dataframes(db, dataset_type: str) -> pd.DataFrame:
 
     # STOCK MOVEMENTS
 
-    movements = db.query(StockMovement).filter_by(
-        business_id=BUSINESS_ID
-    ).order_by(
+    movements = history_records(db, access.require(), "Movements").order_by(None).order_by(
         StockMovement.created_at,
         StockMovement.id
     ).all()
@@ -865,17 +858,17 @@ def _mapping_controls(
     return mapping
 
 
-def _show_import_tab():
+def _show_import_tab(sq=False):
 
-    st.subheader("Import business records")
+    st.subheader("Zgjidhni të dhënat dhe skedarin" if sq else "Choose a dataset and file")
 
     dataset_type = st.selectbox(
-        "What type of data are you importing?",
+        "Lloji i të dhënave" if sq else "Type of data",
         list(IMPORT_FIELDS.keys()),
     )
 
     uploaded_file = st.file_uploader(
-        "Choose a CSV or Excel (.xlsx) file",
+        "Zgjidhni skedarin CSV ose Excel (.xlsx)" if sq else "Choose a CSV or Excel (.xlsx) file",
         type=["csv", "xlsx"],
         key="business_data_upload",
         help=(
@@ -888,6 +881,7 @@ def _show_import_tab():
     if uploaded_file is None:
 
         st.info(
+            "Ngarkoni një skedar për të parë dhe lidhur kolonat." if sq else
             "Upload a CSV or XLSX file to preview it "
             "and match its columns."
         )
@@ -913,7 +907,7 @@ def _show_import_tab():
 
     st.dataframe(
         source_frame.head(10),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -960,7 +954,7 @@ def _show_import_tab():
 
             st.dataframe(
                 pd.DataFrame(errors),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -1017,12 +1011,8 @@ def _show_import_tab():
                     uploaded_file.name,
                 )
 
-                st.success(
-                    f"Successfully imported {count:,} "
-                    f"{dataset_type.lower()} records into SQL Server."
-                )
-
-                st.rerun()
+                ui.confirmed(f"Rreshta të importuar · {count:,}" if sq else
+                             f"Imported {count:,} {dataset_type.lower()} records.")
 
             except Exception as exc:
 
@@ -1031,12 +1021,12 @@ def _show_import_tab():
                 )
 
 
-def _show_export_tab():
+def _show_export_tab(sq=False):
 
-    st.subheader("Export business records")
+    st.subheader("Shkarkoni të dhënat" if sq else "Download business records")
 
     dataset_type = st.selectbox(
-        "Choose records to export",
+        "Zgjidhni të dhënat për eksport" if sq else "Choose records to export",
         [
             "Products",
             "Sales",
@@ -1075,12 +1065,13 @@ def _show_export_tab():
 
     st.dataframe(
         export_frame.head(20),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
     safe_name = dataset_type.lower().replace(" ", "_")
 
+    export_frame = export_frame.map(_csv_value)
     csv_bytes = export_frame.to_csv(
         index=False
     ).encode("utf-8-sig")
@@ -1102,49 +1093,26 @@ def _show_export_tab():
 
     col1, col2 = st.columns(2)
 
-    col1.download_button(
-        "Download CSV",
-        data=csv_bytes,
-        file_name=f"{safe_name}_export.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-    col2.download_button(
-        "Download Excel",
-        data=excel_bytes,
-        file_name=f"{safe_name}_export.xlsx",
-        mime=(
-            "application/vnd.openxmlformats-officedocument."
-            "spreadsheetml.sheet"
-        ),
-        use_container_width=True,
-    )
+    with col1:
+        download("Download CSV", csv_bytes, f"{safe_name}_export.csv")
+    with col2:
+        download("Download Excel", excel_bytes, f"{safe_name}_export.xlsx")
 
 
-def show_data_import():
+def show_data_import(preferences=None):
+    access.require("operate")
 
-    st.title("Data Import and Export")
-
-    st.caption(
-        "Bring existing business records into the platform "
-        "and export your stored data."
-    )
-
-    st.warning(
-        "This prototype currently imports and exports records "
-        "for the default business (ID 1). Business registration, "
-        "account selection and full multi-business access controls "
-        "are still planned."
-    )
-
+    sq = (preferences or {}).get("language") == "Albanian"
+    ui.heading("Importi dhe eksporti" if sq else "Import & export",
+               "Kontrolloni tabelën para importimit ose shkarkoni të dhënat e biznesit." if sq else
+               "Check a spreadsheet before importing it or download your business records.")
     import_tab, export_tab = st.tabs([
-        "Import Data",
-        "Export Data",
+        ":material/upload: " + ("Importo" if sq else "Import data"),
+        ":material/download: " + ("Eksporto" if sq else "Export data"),
     ])
 
     with import_tab:
-        _show_import_tab()
+        _show_import_tab(sq)
 
     with export_tab:
-        _show_export_tab()
+        _show_export_tab(sq)
