@@ -3,23 +3,20 @@ import streamlit as st
 
 from sqlalchemy.exc import SQLAlchemyError
 from database.connection import SessionLocal, MaintenanceSession, engine
-from database import access, auth, identity, models
+from database import access, identity, models
 from modules import accounts, ui
 
-# Automatically create SQLite tables (both models and identity), legacy business (id=1), and demo login
+# Automatically create SQLite tables and legacy business (id=1) when no DB_SERVER is set
 if not os.getenv("DB_SERVER"):
     models.Base.metadata.create_all(bind=engine)
-    if hasattr(identity, "Base") and identity.Base is not models.Base:
-        identity.Base.metadata.create_all(bind=engine)
-    with MaintenanceSession.begin() as db:
-        if not db.get(models.Business, 1):
-            db.add(models.Business(id=1, name="My Business"))
-        demo_exists = db.query(identity.Account).filter_by(email="prof@demo.com").first() is not None
-    if not demo_exists:
-        auth.register("Demo Analytics Co", "prof@demo.com", "ProfessorDemo2026!")
-# Automatically create all tables when running in SQLite mode (no DB_SERVER)
-if not os.getenv("DB_SERVER"):
-    models.Base.metadata.create_all(bind=engine)
+    identity.Account.metadata.create_all(bind=engine)
+    try:
+        with MaintenanceSession.begin() as db:
+            if not db.get(models.Business, 1):
+                db.add(models.Business(id=1, name="My Business"))
+    except Exception:
+        pass
+
 
 from modules.app_settings import get_preferences
 from modules.history import show_history
